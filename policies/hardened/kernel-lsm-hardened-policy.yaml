@@ -1,0 +1,40 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-hardened-kernel-lsm
+  annotations:
+    tracegap.io/profile: "hardened"
+    description: "Hardened policy hooking kernel/VFS/LSM primitives and tracepoints independent of syscall entry."
+spec:
+  kprobes:
+    - call: "security_bprm_check"
+      syscall: false
+      args:
+        - index: 0
+          type: "linux_binprm"
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+    - call: "tcp_v4_connect"
+      syscall: false
+      args:
+        - index: 0
+          type: "sock"
+    - call: "security_ptrace_access_check"
+      syscall: false
+      args:
+        - index: 0
+          type: "nop"
+    - call: "__x64_sys_process_vm_writev"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+  tracepoints:
+    - subsystem: "sched"
+      event: "sched_process_fork"
+      args:
+        - index: 0
+          type: "string"

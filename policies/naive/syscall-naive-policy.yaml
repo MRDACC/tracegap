@@ -1,0 +1,36 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-naive-syscalls
+  annotations:
+    tracegap.io/profile: "naive"
+    description: "Naive policy hooking only classic syscall entry points (exposes modern kernel blind spots)."
+spec:
+  kprobes:
+    - call: "__x64_sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+    - call: "__x64_sys_openat"
+      syscall: true
+      args:
+        - index: 1
+          type: "string"
+    - call: "__x64_sys_connect"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+    - call: "__x64_sys_ptrace"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+    - call: "__x64_sys_clone"
+      syscall: true
+      args:
+        - index: 0
+          type: "uint64"

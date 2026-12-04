@@ -1,0 +1,19 @@
+services:
+  tetragon:
+    image: quay.io/cilium/tetragon:v1.3.0
+    container_name: tracegap-tetragon
+    privileged: true
+    pid: host
+    network_mode: host
+    command:
+      - --export-filename=/var/run/cilium/tetragon/tetragon.log
+      - --tracing-policy-dir=/etc/tetragon/tetragon.tp.d
+      - --enable-process-cred=true
+      - --enable-process-ns=true
+    volumes:
+      - /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
+      - /sys/kernel/debug:/sys/kernel/debug
+      - /sys/fs/bpf:/sys/fs/bpf
+      - /proc:/host/proc:ro
+      - ${TETRAGON_POLICY_DIR:-../policies/naive}:/etc/tetragon/tetragon.tp.d:ro
+      - ../tmp/tetragon:/var/run/cilium/tetragon
