@@ -2,7 +2,7 @@
 
 **Differential Blind-Spot Profiler for Linux eBPF Telemetry & EDR Sensors**
 
-[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF.svg)](./.github/workflows/ci.yml)
+[![CI](https://github.com/MRDACC/tracegap/actions/workflows/ci.yml/badge.svg)](https://github.com/MRDACC/tracegap/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Language: Rust](https://img.shields.io/badge/Language-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux%205.15%2B-lightgrey.svg)](https://kernel.org/)

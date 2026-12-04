@@ -6,6 +6,7 @@ default-run = "tracegap"
 authors = ["David Cordeiro <liondacc163@gmail.com>"]
 description = "Differential blind-spot profiler for Linux eBPF telemetry and EDR sensors"
 license = "GPL-3.0-only"
+repository = "https://github.com/MRDACC/tracegap"
 readme = "README.md"
 keywords = ["ebpf", "tetragon", "security", "telemetry", "detection-engineering"]
 categories = ["command-line-utilities", "development-tools::testing"]
