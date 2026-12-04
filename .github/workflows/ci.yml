@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   security-events: write
 
 jobs:
@@ -48,9 +49,16 @@ jobs:
           mkdir -p reports
           cargo run -- correlate --input testdata/naive_policy_tetragon.jsonl --format sarif --output reports/tracegap-naive.sarif
 
+      - name: Upload SARIF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracegap-sarif
+          path: reports/tracegap-naive.sarif
+
       - name: Upload SARIF to GitHub Code Scanning
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: reports/tracegap-naive.sarif
           category: tracegap-telemetry-blindspots
@@ -62,7 +70,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Run RustSec dependency audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
