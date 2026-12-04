@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Keep Cargo.lock committed for binary crates (uncomment below only if converting to a pure library)
+# Cargo.lock
+
+# Local sensor logs & generated reports (preserve anonymized fixtures in testdata/)
+*.jsonl
+!testdata/
+!testdata/**/*.jsonl
+*.sarif
+!testdata/**/*.sarif
+/reports/
+/tmp/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment & local secrets
+.env
+.env.local
