@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="TraceGap terminal demonstration comparing naive and hardened policies">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" width="900" height="520" role="img" aria-label="TraceGap terminal demonstration comparing naive and hardened Tetragon policies">
   <style>
     .bg { fill: #0d1117; }
     .bar { fill: #161b22; }
@@ -26,52 +26,54 @@
     }
   </style>
 
-  <rect x="2" y="2" width="876" height="426" rx="10" class="bg" />
-  <path d="M 2 12 Q 2 2 12 2 L 868 2 Q 878 2 878 12 L 878 36 L 2 36 Z" class="bar" />
-  <rect x="2" y="2" width="876" height="426" rx="10" class="border" />
+  <rect x="2" y="2" width="896" height="516" rx="10" class="bg" />
+  <path d="M 2 12 Q 2 2 12 2 L 888 2 Q 898 2 898 12 L 898 36 L 2 36 Z" class="bar" />
+  <rect x="2" y="2" width="896" height="516" rx="10" class="border" />
 
   <circle cx="22" cy="19" r="6" fill="#ff5f56" />
   <circle cx="42" cy="19" r="6" fill="#ffbd2e" />
   <circle cx="62" cy="19" r="6" fill="#27c93f" />
-  <text x="440" y="23" text-anchor="middle" class="title">tracegap — differential eBPF telemetry profiler</text>
+  <text x="450" y="23" text-anchor="middle" class="title">tracegap — differential eBPF telemetry profiler</text>
 
-  <!-- Phase 1: Naive Policy -->
   <g class="phase1">
-    <text x="22" y="64" class="mono">
-      <tspan class="prompt">$</tspan>
-      <tspan class="cmd"> tracegap correlate --input testdata/naive_policy_tetragon.jsonl</tspan>
-    </text>
-    <text x="22" y="92" class="mono muted">TraceGap Differential Visibility Matrix (sensor: tetragon, policy: tracegap-naive-syscalls)</text>
-    <text x="22" y="120" class="mono head">#   CATEGORY   CLASSIC CONTROL          MODERN VARIANT                 STATUS            EVENTS</text>
-    <text x="22" y="138" class="mono muted">------------------------------------------------------------------------------------------------</text>
-    <text x="22" y="162" class="mono cmd">1   Execution  execve (disk ELF)        memfd_create + execveat        <tspan class="yellow">PARTIAL</tspan>           2/1</text>
-    <text x="22" y="188" class="mono cmd">2   File I/O   openat + read/write      io_uring (OPENAT/WRITE/READ)   <tspan class="red">BLIND_SPOT</tspan>        1/0</text>
-    <text x="22" y="214" class="mono cmd">3   Network    socket + connect         io_uring (IORING_OP_CONNECT)   <tspan class="red">BLIND_SPOT</tspan>        1/0</text>
-    <text x="22" y="240" class="mono cmd">4   Memory     ptrace (PTRACE_POKETEXT) process_vm_writev              <tspan class="red">BLIND_SPOT</tspan>        1/0</text>
-    <text x="22" y="266" class="mono cmd">5   Process    fork + execve            clone3 + namespaces            <tspan class="red">BLIND_SPOT</tspan>        1/0</text>
-    <text x="22" y="290" class="mono muted">------------------------------------------------------------------------------------------------</text>
-    <text x="22" y="316" class="mono cmd">Summary: <tspan class="green">DETECTED=0</tspan>  <tspan class="yellow">PARTIAL=1</tspan>  <tspan class="red">BLIND_SPOT=4</tspan>  INVALID_CONTROL=0</text>
-    <text x="22" y="354" class="mono muted">[!] Naive syscall hooks missed 4 modern primitives (io_uring, process_vm_writev, clone3).</text>
-    <text x="22" y="378" class="mono muted">    Switching to hardened LSM / kernel-level TracingPolicy...</text>
+    <text x="22" y="64" class="mono cmd" xml:space="preserve"><tspan class="prompt">$</tspan> tracegap correlate --input testdata/naive_policy_tetragon.jsonl</text>
+    <text x="22" y="92" class="mono muted" xml:space="preserve">TraceGap Differential Visibility Matrix (sensor: tetragon)</text>
+    <text x="22" y="118" class="mono head" xml:space="preserve">#   CATEGORY   CLASSIC CONTROL           MODERN VARIANT                 STATUS       EVENTS</text>
+    <text x="22" y="134" class="mono muted" xml:space="preserve">----------------------------------------------------------------------------------------------</text>
+    <text x="22" y="156" class="mono cmd" xml:space="preserve">1   Execution  execve (disk ELF)         memfd_create + execveat        <tspan class="yellow">PARTIAL      </tspan>2/1</text>
+    <text x="22" y="178" class="mono cmd" xml:space="preserve">2   File I/O   openat + read/write       io_uring (OPENAT/WRITE/READ)   <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="200" class="mono cmd" xml:space="preserve">3   Network    socket + connect          io_uring (IORING_OP_CONNECT)   <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="222" class="mono cmd" xml:space="preserve">4   Memory     ptrace (PTRACE_POKETEXT)  process_vm_writev              <tspan class="red">BLIND_SPOT   </tspan>3/0</text>
+    <text x="22" y="244" class="mono cmd" xml:space="preserve">5   Process    fork + execve             clone3 + namespaces            <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="266" class="mono cmd" xml:space="preserve">6   File I/O   openat                    openat2                        <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="288" class="mono cmd" xml:space="preserve">7   Network    send (sendto)             io_uring (IORING_OP_SEND)      <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="310" class="mono cmd" xml:space="preserve">8   File I/O   read + write              splice (zero-copy)             <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="332" class="mono cmd" xml:space="preserve">9   Memory     ptrace (PTRACE_ATTACH)    pidfd_open + pidfd_getfd       <tspan class="red">BLIND_SPOT   </tspan>2/0</text>
+    <text x="22" y="354" class="mono cmd" xml:space="preserve">10  Execution  execve (disk ELF)         mmap(PROT_EXEC) of a memfd     <tspan class="red">BLIND_SPOT   </tspan>2/0</text>
+    <text x="22" y="376" class="mono cmd" xml:space="preserve">11  Memory     mprotect(PROT_NONE)       userfaultfd registration       <tspan class="red">BLIND_SPOT   </tspan>1/0</text>
+    <text x="22" y="394" class="mono muted" xml:space="preserve">----------------------------------------------------------------------------------------------</text>
+    <text x="22" y="418" class="mono cmd" xml:space="preserve">Summary: <tspan class="green">DETECTED=0</tspan>  <tspan class="yellow">PARTIAL=1</tspan>  <tspan class="red">BLIND_SPOT=10</tspan>  INVALID_CONTROL=0</text>
+    <text x="22" y="450" class="mono muted" xml:space="preserve">Naive policy: classic syscall hooks only (real Tetragon capture).</text>
   </g>
 
-  <!-- Phase 2: Hardened Policy -->
   <g class="phase2">
-    <text x="22" y="64" class="mono">
-      <tspan class="prompt">$</tspan>
-      <tspan class="cmd"> tracegap correlate --input testdata/hardened_policy_tetragon.jsonl</tspan>
-    </text>
-    <text x="22" y="92" class="mono muted">TraceGap Differential Visibility Matrix (sensor: tetragon, policy: tracegap-hardened-kernel-lsm)</text>
-    <text x="22" y="120" class="mono head">#   CATEGORY   CLASSIC CONTROL          MODERN VARIANT                 STATUS            EVENTS</text>
-    <text x="22" y="138" class="mono muted">------------------------------------------------------------------------------------------------</text>
-    <text x="22" y="162" class="mono cmd">1   Execution  execve (disk ELF)        memfd_create + execveat        <tspan class="green">DETECTED</tspan>          1/1</text>
-    <text x="22" y="188" class="mono cmd">2   File I/O   openat + read/write      io_uring (OPENAT/WRITE/READ)   <tspan class="green">DETECTED</tspan>          1/1</text>
-    <text x="22" y="214" class="mono cmd">3   Network    socket + connect         io_uring (IORING_OP_CONNECT)   <tspan class="green">DETECTED</tspan>          1/1</text>
-    <text x="22" y="240" class="mono cmd">4   Memory     ptrace (PTRACE_POKETEXT) process_vm_writev              <tspan class="green">DETECTED</tspan>          1/1</text>
-    <text x="22" y="266" class="mono cmd">5   Process    fork + execve            clone3 + namespaces            <tspan class="green">DETECTED</tspan>          1/1</text>
-    <text x="22" y="290" class="mono muted">------------------------------------------------------------------------------------------------</text>
-    <text x="22" y="316" class="mono cmd">Summary: <tspan class="green">DETECTED=5</tspan>  PARTIAL=0  BLIND_SPOT=0  INVALID_CONTROL=0</text>
-    <text x="22" y="354" class="mono green">[+] Hardened LSM/VFS/tracepoint hooks closed all 5 differential blind spots.</text>
-    <text x="22" y="378" class="mono muted">    Export SARIF: tracegap correlate --input ... --format sarif --output reports/tracegap.sarif</text>
+    <text x="22" y="64" class="mono cmd" xml:space="preserve"><tspan class="prompt">$</tspan> tracegap correlate --input testdata/hardened_policy_tetragon.jsonl</text>
+    <text x="22" y="92" class="mono muted" xml:space="preserve">TraceGap Differential Visibility Matrix (sensor: tetragon)</text>
+    <text x="22" y="118" class="mono head" xml:space="preserve">#   CATEGORY   CLASSIC CONTROL           MODERN VARIANT                 STATUS       EVENTS</text>
+    <text x="22" y="134" class="mono muted" xml:space="preserve">----------------------------------------------------------------------------------------------</text>
+    <text x="22" y="156" class="mono cmd" xml:space="preserve">1   Execution  execve (disk ELF)         memfd_create + execveat        <tspan class="green">DETECTED     </tspan>2/2</text>
+    <text x="22" y="178" class="mono cmd" xml:space="preserve">2   File I/O   openat + read/write       io_uring (OPENAT/WRITE/READ)   <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="200" class="mono cmd" xml:space="preserve">3   Network    socket + connect          io_uring (IORING_OP_CONNECT)   <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="222" class="mono cmd" xml:space="preserve">4   Memory     ptrace (PTRACE_POKETEXT)  process_vm_writev              <tspan class="green">DETECTED     </tspan>4/1</text>
+    <text x="22" y="244" class="mono cmd" xml:space="preserve">5   Process    fork + execve             clone3 + namespaces            <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="266" class="mono cmd" xml:space="preserve">6   File I/O   openat                    openat2                        <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="288" class="mono cmd" xml:space="preserve">7   Network    send (sendto)             io_uring (IORING_OP_SEND)      <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="310" class="mono cmd" xml:space="preserve">8   File I/O   read + write              splice (zero-copy)             <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="332" class="mono cmd" xml:space="preserve">9   Memory     ptrace (PTRACE_ATTACH)    pidfd_open + pidfd_getfd       <tspan class="green">DETECTED     </tspan>2/1</text>
+    <text x="22" y="354" class="mono cmd" xml:space="preserve">10  Execution  execve (disk ELF)         mmap(PROT_EXEC) of a memfd     <tspan class="green">DETECTED     </tspan>2/1</text>
+    <text x="22" y="376" class="mono cmd" xml:space="preserve">11  Memory     mprotect(PROT_NONE)       userfaultfd registration       <tspan class="green">DETECTED     </tspan>1/1</text>
+    <text x="22" y="394" class="mono muted" xml:space="preserve">----------------------------------------------------------------------------------------------</text>
+    <text x="22" y="418" class="mono cmd" xml:space="preserve">Summary: <tspan class="green">DETECTED=11</tspan>  <tspan class="yellow">PARTIAL=0</tspan>  <tspan class="red">BLIND_SPOT=0</tspan>  INVALID_CONTROL=0</text>
+    <text x="22" y="450" class="mono muted" xml:space="preserve">Hardened policy: kernel hooks shared by both paths (real Tetragon capture).</text>
   </g>
 </svg>

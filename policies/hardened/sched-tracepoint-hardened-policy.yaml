@@ -4,8 +4,9 @@ metadata:
   name: tracegap-hardened-sched-tracepoints
   annotations:
     tracegap.io/profile: "hardened"
-    description: "Hardened policy: scheduler tracepoint observing every process creation path (fork, vfork, clone, clone3)."
+    description: "Hardened policy tracepoints: every process creation path (fork, vfork, clone, clone3), and write(2)."
 spec:
+  # Integer arguments declare their width explicitly: with `int`, Tetragon 1.6/1.7 report 0.
   # Index counts every field of events/sched/sched_process_fork/format, including the common_*
   # header: 4 = parent_comm, 5 = parent_pid, 6 = child_comm, 7 = child_pid.
   tracepoints:
@@ -13,4 +14,15 @@ spec:
       event: "sched_process_fork"
       args:
         - index: 7 # child_pid
-          type: "int"
+          type: "uint32"
+    # write(2) on TraceGap's fixed descriptors (splice(2) is covered by iter_file_splice_write).
+    - subsystem: "syscalls"
+      event: "sys_enter_write"
+      args:
+        - index: 5 # fd
+          type: "uint64"
+      selectors:
+        - matchArgs:
+            - index: 5
+              operator: "Equal"
+              values: ["730", "731"]

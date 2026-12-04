@@ -36,6 +36,16 @@ fn real_captures_attribute_each_leg_to_the_expected_hook() {
             ("net".into(), s(&["syscalls:sys_enter_connect"]), s(&[])),
             ("memory".into(), s(&["__x64_sys_ptrace"]), s(&[])),
             ("process".into(), s(&["__x64_sys_clone"]), s(&[])),
+            ("openat2".into(), s(&["syscalls:sys_enter_openat"]), s(&[])),
+            ("send".into(), s(&["syscalls:sys_enter_sendto"]), s(&[])),
+            ("splice".into(), s(&["syscalls:sys_enter_write"]), s(&[])),
+            ("fdtheft".into(), s(&["__x64_sys_ptrace"]), s(&[])),
+            (
+                "mmap".into(),
+                s(&["__x64_sys_execve", "process_exec"]),
+                s(&[])
+            ),
+            ("uffd".into(), s(&["__x64_sys_mprotect"]), s(&[])),
         ]
     );
     assert_eq!(
@@ -50,13 +60,39 @@ fn real_captures_attribute_each_leg_to_the_expected_hook() {
             ("net".into(), s(&["tcp_connect"]), s(&["tcp_connect"])),
             (
                 "memory".into(),
-                s(&["security_ptrace_traceme"]),
+                s(&["__x64_sys_ptrace", "security_ptrace_traceme"]),
                 s(&["__x64_sys_process_vm_writev"])
             ),
             (
                 "process".into(),
                 s(&["sched:sched_process_fork"]),
                 s(&["sched:sched_process_fork"])
+            ),
+            ("openat2".into(), s(&["fd_install"]), s(&["fd_install"])),
+            (
+                "send".into(),
+                s(&["tcp_sendmsg_locked"]),
+                s(&["tcp_sendmsg_locked"])
+            ),
+            (
+                "splice".into(),
+                s(&["syscalls:sys_enter_write"]),
+                s(&["iter_file_splice_write"])
+            ),
+            (
+                "fdtheft".into(),
+                s(&["__x64_sys_ptrace"]),
+                s(&["__x64_sys_pidfd_getfd"])
+            ),
+            (
+                "mmap".into(),
+                s(&["security_bprm_check", "process_exec"]),
+                s(&["security_mmap_file"])
+            ),
+            (
+                "uffd".into(),
+                s(&["__x64_sys_mprotect"]),
+                s(&["__x64_sys_userfaultfd"])
             ),
         ]
     );
@@ -66,9 +102,9 @@ fn real_captures_attribute_each_leg_to_the_expected_hook() {
 fn synthetic_canary_fixtures_still_work_in_legacy_offline_mode() {
     // Hand-written logs without a capture header use canary-token correlation.
     let naive = correlate_file("testdata/synthetic/naive_policy_canaries.jsonl");
-    assert_eq!((naive.summary.partial, naive.summary.blind_spot), (1, 4));
+    assert_eq!((naive.summary.partial, naive.summary.blind_spot), (1, 10));
     let hardened = correlate_file("testdata/synthetic/hardened_policy_canaries.jsonl");
-    assert_eq!(hardened.summary.detected, 5);
+    assert_eq!(hardened.summary.detected, 11);
 }
 
 #[test]
@@ -76,7 +112,7 @@ fn offline_naive_policy_exposes_partial_and_blind_spots() {
     // Real capture: Tetragon v1.8.0, Linux 7.3, policies/naive.
     let report = correlate_file("testdata/naive_policy_tetragon.jsonl");
 
-    assert_eq!(report.findings.len(), 5);
+    assert_eq!(report.findings.len(), 11);
     assert_eq!(report.findings[0].spec.id, "exec");
     assert_eq!(report.findings[0].status, VisibilityState::Partial);
     assert_eq!(report.findings[1].spec.id, "io");
@@ -90,16 +126,16 @@ fn offline_naive_policy_exposes_partial_and_blind_spots() {
 
     assert_eq!(report.summary.detected, 0);
     assert_eq!(report.summary.partial, 1);
-    assert_eq!(report.summary.blind_spot, 4);
+    assert_eq!(report.summary.blind_spot, 10);
     assert_eq!(report.summary.invalid_control, 0);
 }
 
 #[test]
-fn offline_hardened_policy_detects_all_five_pairs() {
+fn offline_hardened_policy_detects_all_pairs() {
     // Real capture: Tetragon v1.8.0, Linux 7.3, policies/hardened.
     let report = correlate_file("testdata/hardened_policy_tetragon.jsonl");
 
-    assert_eq!(report.findings.len(), 5);
+    assert_eq!(report.findings.len(), 11);
     for finding in &report.findings {
         assert_eq!(
             finding.status,
@@ -108,7 +144,7 @@ fn offline_hardened_policy_detects_all_five_pairs() {
             finding.spec.id
         );
     }
-    assert_eq!(report.summary.detected, 5);
+    assert_eq!(report.summary.detected, 11);
     assert_eq!(report.summary.partial, 0);
     assert_eq!(report.summary.blind_spot, 0);
     assert_eq!(report.summary.invalid_control, 0);
@@ -124,7 +160,7 @@ fn missing_classic_control_is_flagged_invalid_control() {
 
     assert_eq!(report.findings[0].spec.id, "exec");
     assert_eq!(report.findings[0].status, VisibilityState::InvalidControl);
-    assert_eq!(report.summary.invalid_control, 5);
+    assert_eq!(report.summary.invalid_control, 11);
 }
 
 #[test]
@@ -141,10 +177,10 @@ fn sarif_export_contains_valid_schema_and_results() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        11
     );
-    // 1 PARTIAL + 4 BLIND_SPOT = 5 actionable SARIF results
-    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 5);
+    // 1 PARTIAL + 10 BLIND_SPOT = 11 actionable SARIF results
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 11);
 }
 
 #[test]
@@ -167,6 +203,8 @@ fn execution_correlation_matches_target_hint_without_cli_canary() {
             canary: "tg-net-classic-test123".to_string(),
             pid: Some(777),
             target_hint: Some("127.0.0.1:51234".to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: true,
             notes: None,
         },
@@ -176,6 +214,8 @@ fn execution_correlation_matches_target_hint_without_cli_canary() {
             canary: "tg-net-modern-test123".to_string(),
             pid: Some(777),
             target_hint: Some("127.0.0.1:51235".to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: true,
             notes: None,
         },
@@ -210,6 +250,8 @@ fn leg(pair: &str, role: ProbeRole, pid: Option<u32>, hint: Option<&str>) -> Pro
         canary: format!("tg-{pair}-{tag}-abcdef123456"),
         pid,
         target_hint: hint.map(str::to_string),
+        syscall_arg: None,
+        new_user_ns: false,
         succeeded: true,
         notes: None,
     }
@@ -504,7 +546,7 @@ fn terminal_report_without_color_has_no_ansi_escapes_and_stays_aligned() {
     let plain = reports::render_with_color(&report, OutputFormat::Terminal, false).unwrap();
     assert!(!plain.contains('\x1b'), "{plain}");
     assert!(plain.contains("BLIND_SPOT"));
-    assert!(plain.contains("Summary: DETECTED=0  PARTIAL=1  BLIND_SPOT=4  INVALID_CONTROL=0"));
+    assert!(plain.contains("Summary: DETECTED=0  PARTIAL=1  BLIND_SPOT=10  INVALID_CONTROL=0"));
 
     let colored = reports::render(&report, OutputFormat::Terminal).unwrap();
     assert!(colored.contains("\x1b[31mBLIND_SPOT\x1b[0m"));
@@ -557,4 +599,205 @@ fn telemetry_event_json_without_int_args_still_deserializes() {
     let json = r#"{"sensor":"tetragon","kind":"exec","timestamp":null,"function_name":null,"policy_name":null,"pid":1,"binary":null,"arguments":null,"paths":[],"destinations":[],"canaries":[],"synthetic_path":false}"#;
     let ev: tracegap::sensors::TelemetryEvent = serde_json::from_str(json).unwrap();
     assert!(ev.int_args.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attribution rules of the newer pairs
+// ---------------------------------------------------------------------------------------------
+
+/// A leg running in the orchestrator (pid 100), identified by its syscall argument.
+fn orchestrator_leg(pair: &str, role: ProbeRole, arg: i64) -> ProbeExecution {
+    let mut leg = leg(pair, role, Some(100), None);
+    leg.syscall_arg = Some(arg);
+    leg
+}
+
+fn kprobe(pid: u32, func: &str, args: &str) -> String {
+    format!(
+        r#"{{"process_kprobe":{{"process":{{"pid":{pid},"binary":"/opt/tracegap","arguments":"run"}},"function_name":"{func}","args":[{args}]}}}}"#
+    )
+}
+
+fn single(
+    pair_id: &str,
+    classic: ProbeExecution,
+    modern: ProbeExecution,
+    jsonl: &str,
+) -> correlator::PairFinding {
+    correlator::correlate_executions("tetragon", &[pair(pair_id, classic, modern)], &parse(jsonl))
+        .findings
+        .remove(0)
+}
+
+#[test]
+fn fd_only_hooks_are_attributed_by_descriptor_number() {
+    let classic = orchestrator_leg("splice", ProbeRole::ClassicControl, 730);
+    let modern = orchestrator_leg("splice", ProbeRole::ModernVariant, 731);
+    let events = kprobe(100, "__x64_sys_write", r#"{"int_arg":730}"#);
+    let finding = single("splice", classic.clone(), modern.clone(), &events);
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 0));
+    assert_eq!(finding.status, VisibilityState::BlindSpot);
+
+    // Another descriptor, or the same one in another process, is not evidence.
+    for other in [
+        kprobe(100, "__x64_sys_write", r#"{"int_arg":3}"#),
+        kprobe(999, "__x64_sys_write", r#"{"int_arg":730}"#),
+    ] {
+        let finding = single("splice", classic.clone(), modern.clone(), &other);
+        assert_eq!(finding.classic_events, 0);
+    }
+}
+
+#[test]
+fn connecting_or_opening_does_not_count_for_data_transfer_pairs() {
+    let mut classic = orchestrator_leg("send", ProbeRole::ClassicControl, 720);
+    let mut modern = orchestrator_leg("send", ProbeRole::ModernVariant, 721);
+    classic.target_hint = Some("127.0.0.1:1000".to_string());
+    modern.target_hint = Some("127.0.0.1:1001".to_string());
+    let sock = |port: u16| format!(r#"{{"sock_arg":{{"daddr":"127.0.0.1","dport":{port}}}}}"#);
+    let events = [
+        kprobe(100, "tcp_sendmsg_locked", &sock(1000)),
+        kprobe(100, "tcp_connect", &sock(1001)),
+    ]
+    .join("\n");
+    let finding = single("send", classic, modern, &events);
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 0));
+    assert_eq!(finding.status, VisibilityState::BlindSpot);
+}
+
+#[test]
+fn memfd_mapping_without_a_path_is_matched_by_protection_bits() {
+    let classic = leg("mmap", ProbeRole::ClassicControl, Some(200), None);
+    let modern = orchestrator_leg("mmap", ProbeRole::ModernVariant, 5);
+    let events = [
+        kprobe(200, "security_bprm_check", ""),
+        kprobe(
+            100,
+            "security_mmap_file",
+            r#"{"file_arg":{"permission":"-rwxrwxrwx"}},{"size_arg":"5"}"#,
+        ),
+        // An ordinary data mapping must not match.
+        kprobe(
+            100,
+            "security_mmap_file",
+            r#"{"file_arg":{"permission":"---------"}},{"size_arg":"3"}"#,
+        ),
+    ]
+    .join("\n");
+    let finding = single("mmap", classic, modern, &events);
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 1));
+    assert_eq!(finding.status, VisibilityState::Detected);
+}
+
+#[test]
+fn exec_only_evidence_without_the_canary_path_is_partial_however_the_sensor_spells_it() {
+    let disk = "/opt/tracegap-canary";
+    let classic = leg("exec", ProbeRole::ClassicControl, Some(10), Some(disk));
+    let modern = leg("exec", ProbeRole::ModernVariant, Some(11), Some("/memfd:x"));
+    let exec = |pid: u32, binary: &str| {
+        format!(r#"{{"process_exec":{{"process":{{"pid":{pid},"binary":"{binary}"}}}}}}"#)
+    };
+    // No `memfd:`, `(deleted)` or `/dev/fd/` marker at all.
+    let events = [exec(10, disk), exec(11, "anon_inode:42")].join("\n");
+    let finding = single("exec", classic, modern, &events);
+    assert_eq!(finding.status, VisibilityState::Partial);
+}
+
+#[test]
+fn process_pair_states_whether_the_new_namespace_is_reflected() {
+    let bin = "/opt/tracegap-canary";
+    let classic = leg("process", ProbeRole::ClassicControl, Some(10), Some(bin));
+    let mut modern = leg("process", ProbeRole::ModernVariant, Some(11), Some(bin));
+    modern.new_user_ns = true;
+    let exec = |pid: u32, ns: u32| {
+        format!(
+            r#"{{"process_exec":{{"process":{{"pid":{pid},"binary":"{bin}","ns":{{"user":{{"inum":{ns}}}}}}}}}}}"#
+        )
+    };
+    let run =
+        |events: String| single("process", classic.clone(), modern.clone(), &events).rationale;
+    assert!(run([exec(10, 1), exec(11, 2)].join("\n")).contains("reports a new user namespace"));
+    assert!(run([exec(10, 1), exec(11, 1)].join("\n")).contains("not reflected"));
+    assert!(run(String::new()).contains("not possible"));
+}
+
+#[test]
+fn old_five_pair_captures_without_new_fields_still_replay() {
+    // `syscall_arg` and `new_user_ns` are optional in capture headers.
+    let json = r#"{"pair_id":"net","role":"classic_control","canary":"c","pid":1,"target_hint":null,"succeeded":true,"notes":null}"#;
+    let leg: ProbeExecution = serde_json::from_str(json).unwrap();
+    assert_eq!((leg.syscall_arg, leg.new_user_ns), (None, false));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real captures from every sensor (Ubuntu 24.04 lab VM; LSM profile from the validation host)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn every_committed_capture_replays_its_live_matrix() {
+    use VisibilityState::{BlindSpot as B, Detected as D, Partial as P};
+    // Pair order: exec io net memory process openat2 send splice fdtheft mmap uffd.
+    let expected = [
+        (
+            "testdata/lsm_policy_tetragon.jsonl",
+            [D, D, D, D, D, D, D, D, D, D, D],
+        ),
+        (
+            "testdata/vm/auditd_naive.capture",
+            [B, B, B, B, D, B, B, B, B, B, B],
+        ),
+        (
+            "testdata/vm/auditd_hardened.capture",
+            [P, P, D, D, D, D, B, D, D, D, D],
+        ),
+        (
+            "testdata/vm/falco_naive.capture",
+            [P, B, B, B, B, B, B, B, B, B, B],
+        ),
+        (
+            "testdata/vm/falco_hardened.capture",
+            [P, B, B, D, D, D, B, D, D, D, D],
+        ),
+    ];
+    for (path, states) in expected {
+        // The default sensor is Tetragon: the capture header selects the right reader.
+        let report = correlate_file(path);
+        let got: Vec<VisibilityState> = report.findings.iter().map(|f| f.status).collect();
+        assert_eq!(got, states, "{path}");
+    }
+}
+
+#[test]
+fn ring_operation_without_an_object_is_partial_not_detected() {
+    let sensor = tracegap::sensors::by_name("auditd").unwrap();
+    let classic = leg(
+        "io",
+        ProbeRole::ClassicControl,
+        Some(100),
+        Some("/tmp/c.canary"),
+    );
+    let modern = leg(
+        "io",
+        ProbeRole::ModernVariant,
+        Some(100),
+        Some("/tmp/m.canary"),
+    );
+    let log = "type=SYSCALL msg=audit(1.0:1): arch=c000003e syscall=257 pid=100\n\
+               type=PATH msg=audit(1.0:1): item=0 name=\"/tmp/c.canary\" nametype=CREATE\n\
+               type=URINGOP msg=audit(1.0:2): uring_op=18 pid=100\n";
+    let events = sensor.parse_jsonl_str(log).unwrap();
+    let report = correlator::correlate_executions(
+        "auditd",
+        &[pair("io", classic.clone(), modern.clone())],
+        &events,
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::Partial);
+
+    // Another process's ring operation is not evidence.
+    let events = sensor
+        .parse_jsonl_str(&log.replace("uring_op=18 pid=100", "uring_op=18 pid=999"))
+        .unwrap();
+    let report =
+        correlator::correlate_executions("auditd", &[pair("io", classic, modern)], &events);
+    assert_eq!(report.findings[0].status, VisibilityState::BlindSpot);
 }

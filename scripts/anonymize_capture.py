@@ -2,7 +2,7 @@
 # TraceGap — Differential blind-spot profiler for Linux eBPF telemetry.
 # Copyright (C) 2026 David Cordeiro
 # SPDX-License-Identifier: GPL-3.0-only
-"""Anonymize a `tracegap run --save-capture` file before sharing it or committing it as a fixture.
+"""Anonymize a Tetragon `tracegap run --save-capture` file before sharing or committing it.
 
 Captures hold raw sensor events, which include host metadata: hostname (also base64-encoded inside
 Tetragon exec IDs), home and working directories, the arguments of the shell that launched
@@ -95,7 +95,13 @@ def main():
         for raw in src:
             raw = raw.strip()
             if raw:
-                lines.append(json.dumps(scrub(json.loads(raw), replacements, hosts), separators=(",", ":")))
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    sys.exit(f"{args.input} is not a JSON capture (only Tetragon captures are supported)")
+                if "output_fields" in event:
+                    sys.exit(f"{args.input} is a Falco capture (only Tetragon captures are supported)")
+                lines.append(json.dumps(scrub(event, replacements, hosts), separators=(",", ":")))
     text = "\n".join(lines) + "\n"
 
     leaked = [t for t in args.forbid if t.lower() in text.lower()]

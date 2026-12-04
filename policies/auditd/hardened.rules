@@ -1,0 +1,20 @@
+## TraceGap hardened profile for auditd: modern syscalls and io_uring operations.
+## Load with: sudo auditctl -R policies/auditd/hardened.rules   (clears existing rules)
+-D
+-b 16384
+-a always,exit -F arch=b64 -S execve,execveat -k tracegap
+-a always,exit -F arch=b64 -S openat,openat2 -k tracegap
+-a always,exit -F arch=b64 -S connect,ptrace,process_vm_writev,pidfd_getfd -k tracegap
+-a always,exit -F arch=b64 -S clone,fork,vfork,clone3 -k tracegap
+-a always,exit -F arch=b64 -S userfaultfd -k tracegap
+-a always,exit -F arch=b64 -S sendto -F a0=720 -k tracegap
+-a always,exit -F arch=b64 -S sendto -F a0=721 -k tracegap
+-a always,exit -F arch=b64 -S write -F a0=730 -k tracegap
+-a always,exit -F arch=b64 -S write -F a0=731 -k tracegap
+-a always,exit -F arch=b64 -S splice -F a2=731 -k tracegap
+## 5 = PROT_READ|PROT_EXEC.
+-a always,exit -F arch=b64 -S mmap -F a2=5 -k tracegap
+-a always,exit -F arch=b64 -S mprotect -F a1=45056 -k tracegap
+## io_uring operations bypass syscall rules; the io_uring filter needs Linux 5.16+ and audit 3.0+.
+## audit 3.1 cannot name IORING_OP_SEND, so data sent through a ring stays invisible.
+-a always,io_uring -S openat -S connect

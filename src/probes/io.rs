@@ -41,6 +41,8 @@ fn run_classic_openat(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("invalid path: {err}")),
             };
@@ -56,6 +58,8 @@ fn run_classic_openat(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(path.display().to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!(
                 "openat failed: {}",
@@ -89,6 +93,8 @@ fn run_classic_openat(canary: &str) -> ProbeExecution {
         canary: canary.to_string(),
         pid: Some(std::process::id()),
         target_hint: Some(path.display().to_string()),
+        syscall_arg: None,
+        new_user_ns: false,
         succeeded: ok,
         notes: if ok {
             None
@@ -114,6 +120,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("invalid path: {err}")),
             };
@@ -129,6 +137,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("io_uring_setup failed: {err}")),
             };
@@ -150,6 +160,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("io_uring SQ push failed: {err}")),
             };
@@ -163,6 +175,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(path.display().to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!("io_uring openat submit failed: {err}")),
         };
@@ -177,6 +191,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!(
                     "IORING_OP_OPENAT failed: {}",
@@ -191,6 +207,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(path.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some("missing completion queue entry for OPENAT".to_string()),
             };
@@ -248,6 +266,8 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
         canary: canary.to_string(),
         pid: Some(std::process::id()),
         target_hint: Some(path.display().to_string()),
+        syscall_arg: None,
+        new_user_ns: false,
         succeeded: ok,
         notes: if ok {
             None

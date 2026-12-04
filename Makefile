@@ -1,4 +1,4 @@
-.PHONY: build build-release fmt clippy test check demo-offline sarif lab-up-naive lab-up-hardened lab-down
+.PHONY: build build-release fmt clippy test check demo-offline sarif lab-up-naive lab-up-hardened lab-up-lsm lab-down check-tracepoints test-scripts bench
 
 build:
 	cargo build
@@ -15,7 +15,7 @@ clippy:
 test:
 	cargo test
 
-check: fmt clippy test
+check: fmt clippy test test-scripts
 
 demo-offline:
 	@echo "=== Naive Policy Fixture ==="
@@ -30,10 +30,22 @@ sarif:
 	@echo "Wrote reports/tracegap.sarif"
 
 lab-up-naive:
-	TETRAGON_POLICY_DIR=../policies/naive docker compose -f deploy/docker-compose.yml up -d
+	scripts/lab.sh up naive
 
 lab-up-hardened:
-	TETRAGON_POLICY_DIR=../policies/hardened docker compose -f deploy/docker-compose.yml up -d --force-recreate
+	scripts/lab.sh up hardened
+
+lab-up-lsm:
+	scripts/lab.sh up lsm
 
 lab-down:
-	docker compose -f deploy/docker-compose.yml down
+	scripts/lab.sh down
+
+check-tracepoints:
+	scripts/check_tracepoints.py --docker tracegap-tetragon policies/*/*.yaml
+
+test-scripts:
+	python3 -m unittest discover -s scripts -p 'test_*.py'
+
+bench:
+	scripts/bench.py

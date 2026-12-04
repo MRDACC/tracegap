@@ -117,7 +117,11 @@ pub fn render_with_policy(report: &CorrelationReport, policy_uri: &str) -> Resul
         );
         rules.push(SarifRule {
             id: rule_id.clone(),
-            name: format!("{}VisibilityGap", rule_name_prefix(finding.spec.category)),
+            name: format!(
+                "{}{}VisibilityGap",
+                rule_name_prefix(finding.spec.category),
+                capitalize(&finding.spec.id)
+            ),
             short_description: SarifMessage {
                 text: format!(
                     "{}: {} vs {}",
@@ -199,4 +203,11 @@ fn rule_name_prefix(category: ProbeCategory) -> &'static str {
         ProbeCategory::Memory => "Memory",
         ProbeCategory::Process => "Process",
     }
+}
+
+fn capitalize(id: &str) -> String {
+    let mut chars = id.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_ascii_uppercase().to_string() + chars.as_str()
+    })
 }

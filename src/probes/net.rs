@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #[cfg(target_os = "linux")]
+use super::sys::{FD_NET_CLASSIC, move_raw_fd};
+#[cfg(target_os = "linux")]
 use super::{ACCEPT_TIMEOUT, ProbeExecution, ProbeRole, accept_with_timeout};
 use super::{ProbeCategory, ProbeSpec};
 
@@ -58,6 +60,8 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -73,6 +77,8 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!(
                 "socket() failed: {}",
@@ -80,6 +86,9 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
             )),
         };
     }
+
+    // A fixed, high descriptor number lets fd-only hooks (sys_enter_connect) identify this leg.
+    let sock = move_raw_fd(sock, FD_NET_CLASSIC);
 
     let sa = to_sockaddr_in(addr).expect("IPv4 loopback");
     // SAFETY: `sock` is a valid socket fd and `sa` points to a properly sized `sockaddr_in`.
@@ -111,6 +120,8 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
         canary: canary.to_string(),
         pid: Some(std::process::id()),
         target_hint: Some(addr.to_string()),
+        syscall_arg: Some(i64::from(sock)),
+        new_user_ns: false,
         succeeded: connect_err.is_none() && accepted,
         notes: connect_err.or_else(|| {
             (!accepted).then(|| "loopback listener did not receive the connection".to_string())
@@ -131,6 +142,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -146,6 +159,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(std::process::id()),
                 target_hint: Some(addr.to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("io_uring_setup failed: {err}")),
             };
@@ -161,6 +176,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!(
                 "socket() failed: {}",
@@ -200,6 +217,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: true,
             notes: None,
         },
@@ -209,6 +228,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(if res < 0 {
                 format!(
@@ -225,6 +246,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!("io_uring submit failed: {err}")),
         },
@@ -234,6 +257,8 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some("missing completion queue entry for CONNECT".to_string()),
         },

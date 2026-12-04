@@ -3,10 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod exec;
+pub mod fdtheft;
 pub mod io;
 pub mod memory;
+pub mod mmap;
 pub mod net;
+pub mod openat2;
 pub mod process;
+pub mod send;
+pub mod splice;
+#[cfg(target_os = "linux")]
+mod sys;
+pub mod uffd;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -64,8 +72,33 @@ pub struct ProbeExecution {
     pub canary: String,
     pub pid: Option<u32>,
     pub target_hint: Option<String>,
+    /// Distinctive first numeric argument of the leg's syscall (a fixed high file descriptor, a
+    /// mapping length, ...). Lets hooks without paths or endpoints be attributed to one leg even
+    /// when both legs run inside the orchestrator process.
+    #[serde(default)]
+    pub syscall_arg: Option<i64>,
+    /// The leg created its child in a new user namespace (`clone3(CLONE_NEWUSER)`).
+    #[serde(default)]
+    pub new_user_ns: bool,
     pub succeeded: bool,
     pub notes: Option<String>,
+}
+
+impl ProbeExecution {
+    /// A leg that has not (yet) succeeded.
+    pub fn pending(pair_id: &str, role: ProbeRole, canary: &str) -> Self {
+        Self {
+            pair_id: pair_id.to_string(),
+            role,
+            canary: canary.to_string(),
+            pid: None,
+            target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
+            succeeded: false,
+            notes: None,
+        }
+    }
 }
 
 /// Recorded execution metadata for an entire differential pair.
@@ -109,6 +142,12 @@ pub fn catalog() -> Vec<ProbeSpec> {
         net::SPEC.clone(),
         memory::SPEC.clone(),
         process::SPEC.clone(),
+        openat2::SPEC.clone(),
+        send::SPEC.clone(),
+        splice::SPEC.clone(),
+        fdtheft::SPEC.clone(),
+        mmap::SPEC.clone(),
+        uffd::SPEC.clone(),
     ]
 }
 
@@ -162,6 +201,32 @@ pub fn resolve_canary_binary() -> Result<PathBuf, String> {
     )
 }
 
+/// Starts the harmless canary once more, after all probes, as an end-of-run marker in the sensor
+/// stream. Returns its canary token.
+#[cfg(target_os = "linux")]
+pub fn spawn_sentinel() -> Result<String, String> {
+    let canary = format!("tg-sentinel-flush-{}", new_run_id());
+    let binary = resolve_canary_binary()?;
+    let c_path = std::ffi::CString::new(binary.to_string_lossy().as_bytes())
+        .map_err(|e| format!("invalid canary binary path: {e}"))?;
+    let args = build_canary_c_args(&c_path, &canary, "sentinel", "sentinel")?;
+    exec::fork_and_execve(&c_path, &args)?;
+    Ok(canary)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_sentinel() -> Result<String, String> {
+    Err("live kernel probes require Linux".to_string())
+}
+
+/// False when this process runs in a child PID namespace (e.g. inside a container without
+/// `--pid=host`), where the PIDs it sees differ from the ones a host sensor reports.
+pub fn in_initial_pid_namespace() -> bool {
+    // PROC_PID_INIT_INO: the fixed inode of the initial PID namespace.
+    std::fs::read_link("/proc/self/ns/pid")
+        .map_or(true, |link| link.as_os_str() == "pid:[4026531836]")
+}
+
 /// Executes all selected probe pairs (or a single pair if `filter_id` is provided).
 #[cfg(target_os = "linux")]
 pub fn run_pairs(filter_id: Option<&str>) -> Result<Vec<PairExecution>, String> {
@@ -189,6 +254,12 @@ pub fn run_pairs(filter_id: Option<&str>) -> Result<Vec<PairExecution>, String> 
             "net" => net::run_pair(&classic_canary, &modern_canary),
             "memory" => memory::run_pair(&classic_canary, &modern_canary),
             "process" => process::run_pair(&classic_canary, &modern_canary),
+            "openat2" => openat2::run_pair(&classic_canary, &modern_canary),
+            "send" => send::run_pair(&classic_canary, &modern_canary),
+            "splice" => splice::run_pair(&classic_canary, &modern_canary),
+            "fdtheft" => fdtheft::run_pair(&classic_canary, &modern_canary),
+            "mmap" => mmap::run_pair(&classic_canary, &modern_canary),
+            "uffd" => uffd::run_pair(&classic_canary, &modern_canary),
             other => return Err(format!("unimplemented probe pair: {other}")),
         };
 

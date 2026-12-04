@@ -89,12 +89,16 @@ pub fn correlate_executions(
             .filter(|ev| is_leg_evidence(ev, &pair.modern))
             .collect();
 
-        let finding = classify_pair(
+        let mut finding = classify_pair(
             pair.spec.clone(),
             &classic_matches,
             &modern_matches,
             Some((&pair.classic, &pair.modern)),
         );
+        if let Some(note) = namespace_note(pair, events) {
+            finding.rationale.push(' ');
+            finding.rationale.push_str(&note);
+        }
         summary.record(finding.status);
         findings.push(finding);
     }
@@ -110,30 +114,30 @@ pub fn correlate_executions(
 /// Correlates offline JSONL telemetry fixtures using embedded `tg-<pair>-<role>-<id>` canaries.
 pub fn correlate_offline(sensor: &str, events: &[TelemetryEvent]) -> CorrelationReport {
     let catalog = probes::catalog();
+    let ids: Vec<&str> = catalog.iter().map(|spec| spec.id).collect();
+    // `legs[2 * pair]` is the classic leg of a pair, `legs[2 * pair + 1]` the modern one.
+    let mut legs: Vec<Vec<&TelemetryEvent>> = vec![Vec::new(); 2 * ids.len()];
+    // One pass over the events, however many pairs there are.
+    for ev in events {
+        let mut tagged = tagged_legs(ev, &ids);
+        while tagged != 0 {
+            let leg = tagged.trailing_zeros() as usize;
+            tagged &= tagged - 1;
+            if counts_for_pair(ev, ids[leg / 2], ROLES[leg % 2].1) {
+                legs[leg].push(ev);
+            }
+        }
+    }
+
     let mut findings = Vec::new();
     let mut summary = ReportSummary::default();
-
-    for spec in &catalog {
-        let classic_prefix = format!("tg-{}-classic-", spec.id);
-        let modern_prefix = format!("tg-{}-modern-", spec.id);
-
-        let classic_matches: Vec<&TelemetryEvent> = events
-            .iter()
-            .filter(|ev| has_canary_prefix(ev, &classic_prefix))
-            .filter(|ev| counts_for_pair(ev, spec.id, ProbeRole::ClassicControl))
-            .collect();
-        let modern_matches: Vec<&TelemetryEvent> = events
-            .iter()
-            .filter(|ev| has_canary_prefix(ev, &modern_prefix))
-            .filter(|ev| counts_for_pair(ev, spec.id, ProbeRole::ModernVariant))
-            .collect();
-
+    for (spec, matches) in catalog.iter().zip(legs.chunks(2)) {
         // Every catalog pair is reported so the matrix is complete; pairs absent from the capture
         // surface as INVALID_CONTROL instead of being silently dropped.
         let finding = classify_pair(
             ProbeSpecSnapshot::from(spec),
-            &classic_matches,
-            &modern_matches,
+            &matches[0],
+            &matches[1],
             None,
         );
         summary.record(finding.status);
@@ -148,10 +152,45 @@ pub fn correlate_offline(sensor: &str, events: &[TelemetryEvent]) -> Correlation
     }
 }
 
-/// Pairs whose two legs both run inside the orchestrator process (no dedicated child per leg),
-/// so the PID cannot tell the legs apart.
-fn legs_share_orchestrator_pid(pair_id: &str) -> bool {
-    matches!(pair_id, "io" | "net")
+const ROLES: [(&str, ProbeRole); 2] = [
+    ("classic-", ProbeRole::ClassicControl),
+    ("modern-", ProbeRole::ModernVariant),
+];
+
+/// Bit set of the legs whose canary prefix (`tg-<pair>-<role>-`) appears anywhere in the event;
+/// bit numbers index `legs` in [`correlate_offline`].
+fn tagged_legs(ev: &TelemetryEvent, ids: &[&str]) -> u64 {
+    let texts = ev
+        .canaries
+        .iter()
+        .chain(&ev.arguments)
+        .chain(&ev.binary)
+        .chain(&ev.paths);
+    let mut tagged = 0u64;
+    for text in texts {
+        for (at, marker) in text.match_indices("tg-") {
+            let Some((id, rest)) = text[at + marker.len()..].split_once('-') else {
+                continue;
+            };
+            let Some(pair) = ids.iter().position(|known| *known == id) else {
+                continue;
+            };
+            if let Some(role) = ROLES.iter().position(|(tag, _)| rest.starts_with(tag)) {
+                tagged |= 1 << (2 * pair + role);
+            }
+        }
+    }
+    tagged
+}
+
+/// Legs whose syscalls are issued by the orchestrator process itself, so the PID cannot tell
+/// them apart from other legs.
+fn runs_in_orchestrator(pair_id: &str, role: ProbeRole) -> bool {
+    match pair_id {
+        "io" | "net" | "openat2" | "send" | "splice" | "uffd" => true,
+        "fdtheft" | "mmap" => role == ProbeRole::ModernVariant,
+        _ => false,
+    }
 }
 
 /// Returns true if `ev` is telemetry evidence for the probe leg `exec` (live correlation rules).
@@ -161,16 +200,13 @@ pub fn is_leg_evidence(ev: &TelemetryEvent, exec: &ProbeExecution) -> bool {
 
 /// Pair-specific filter applied after an event has been attributed to a leg.
 ///
-/// Legs that spawn a canary child (`exec`, `process`) see that child carry the canary in its
-/// arguments for its whole life, so everything it does afterwards (loading libraries, exiting, ...)
-/// would otherwise count as evidence — e.g. a `sys_enter_openat` tracepoint from the memfd child
-/// would turn a fileless exec into a "deep hook" detection. Only the hook family the pair actually
-/// measures counts: exec hooks for `exec`, process-creation hooks for `process`.
+/// A leg is often visible through activity that says nothing about the technique under test: the
+/// canary child carries the canary for its whole life (loading libraries, exiting, ...), a probe
+/// file is opened before it is written, a socket is connected before data is sent. Only the hook
+/// family the pair actually measures counts. The `io` pair covers the whole open/write/read
+/// sequence and `memory` children carry no canary, so any attributed event counts for them.
 fn counts_for_pair(ev: &TelemetryEvent, pair_id: &str, role: ProbeRole) -> bool {
-    match pair_id {
-        "exec" | "process" => matches_pair_semantics(ev, pair_id, role),
-        _ => true,
-    }
+    matches!(pair_id, "io" | "memory") || matches_pair_semantics(ev, pair_id, role)
 }
 
 fn matches_execution(ev: &TelemetryEvent, exec: &probes::ProbeExecution) -> bool {
@@ -181,13 +217,13 @@ fn matches_execution(ev: &TelemetryEvent, exec: &probes::ProbeExecution) -> bool
     if !ev.canaries.is_empty() {
         return false;
     }
-    let dedicated_child = !legs_share_orchestrator_pid(&exec.pair_id);
-    // A path/endpoint hint is enough for legs that share the orchestrator PID. Legs with a
-    // dedicated child (exec, process, memory) may share the same hint — e.g. every leg that
-    // execs `tracegap-canary` — so the PID must agree as well to avoid cross-pair matches.
+    let shared = runs_in_orchestrator(&exec.pair_id, exec.role);
+    // A path/endpoint hint is enough for legs that run in the orchestrator. Legs with a dedicated
+    // child may share the same hint — e.g. every leg that execs `tracegap-canary` — so the PID
+    // must agree as well to avoid cross-pair matches.
     if let Some(hint) = &exec.target_hint
         && ev.matches_target_hint(hint)
-        && (!dedicated_child || pids_compatible(ev.pid, exec.pid))
+        && (shared || pids_compatible(ev.pid, exec.pid))
     {
         return true;
     }
@@ -202,23 +238,41 @@ fn matches_execution(ev: &TelemetryEvent, exec: &probes::ProbeExecution) -> bool
     if ev.kind == EventKind::Exit {
         return false;
     }
-    if !dedicated_child {
-        // Legs sharing the orchestrator PID can only be told apart by hook identity. The classic
-        // network leg is the only one issuing a connect *syscall* (io_uring's IORING_OP_CONNECT
-        // never does), so a syscall-level connect hook without socket details (e.g. the
-        // `syscalls:sys_enter_connect` tracepoint) from the orchestrator belongs to it.
-        return exec.pair_id == "net"
-            && exec.role == ProbeRole::ClassicControl
-            && ev.pid == Some(pid)
-            && is_connect_syscall_hook(ev.function_name.as_deref().unwrap_or(""));
+    if shared {
+        if ev.pid != Some(pid) || !matches_pair_semantics(ev, &exec.pair_id, exec.role) {
+            return false;
+        }
+        // io_uring operations carry no descriptor or flags. Each of these legs is the only one
+        // submitting its operation through a ring.
+        if is_uring_operation(ev) {
+            return exec.role == ProbeRole::ModernVariant
+                && matches!(exec.pair_id.as_str(), "io" | "net" | "send");
+        }
+        return match exec.syscall_arg {
+            // The hook recorded the leg's distinctive argument (fixed fd, length, flags).
+            Some(arg) => ev.int_args.first() == Some(&arg),
+            // Captures recorded before `syscall_arg` existed: the classic network leg is the only
+            // one issuing a connect *syscall* (IORING_OP_CONNECT never does).
+            None => {
+                exec.pair_id == "net"
+                    && exec.role == ProbeRole::ClassicControl
+                    && is_connect_syscall_hook(ev.function_name.as_deref().unwrap_or(""))
+            }
+        };
     }
     // Either the child itself emitted the event (execve, PTRACE_TRACEME, ...), or the orchestrator
     // acted on the child and the hook recorded the child's PID as a numeric argument
-    // (e.g. `process_vm_writev(pid, ...)`, `ptrace(PTRACE_POKETEXT, pid, ...)`).
+    // (e.g. `process_vm_writev(pid, ...)`, `ptrace(PTRACE_ATTACH, pid, ...)`).
     if ev.pid == Some(pid) || ev.int_args.contains(&i64::from(pid)) {
         return matches_pair_semantics(ev, &exec.pair_id, exec.role);
     }
     false
+}
+
+fn is_uring_operation(ev: &TelemetryEvent) -> bool {
+    ev.function_name
+        .as_deref()
+        .is_some_and(|f| f.starts_with("io_uring:"))
 }
 
 fn is_connect_syscall_hook(func: &str) -> bool {
@@ -234,26 +288,27 @@ fn pids_compatible(event_pid: Option<u32>, exec_pid: Option<u32>) -> bool {
 
 fn matches_pair_semantics(ev: &TelemetryEvent, pair_id: &str, role: ProbeRole) -> bool {
     let func = ev.function_name.as_deref().unwrap_or("");
-    match (pair_id, role) {
-        ("exec", _) => {
-            ev.kind == EventKind::Exec || func.contains("execve") || func.contains("bprm")
-        }
-        ("io", _) => func.contains("open") || func.contains("filp"),
-        ("net", _) => func.contains("connect"),
-        ("memory", ProbeRole::ClassicControl) => func.contains("ptrace"),
-        ("memory", ProbeRole::ModernVariant) => func.contains("process_vm_writev"),
-        ("process", _) => {
-            func.contains("fork") || func.contains("clone") || func.contains("copy_process")
-        }
+    let has = |needles: &[&str]| needles.iter().any(|n| func.contains(n));
+    let exec_hook = || ev.kind == EventKind::Exec || has(&["execve", "bprm"]);
+    let classic = role == ProbeRole::ClassicControl;
+    match pair_id {
+        "exec" => exec_hook(),
+        "io" => has(&["open", "filp"]),
+        "net" => has(&["connect"]),
+        "memory" if classic => has(&["ptrace"]),
+        "memory" => has(&["process_vm_writev"]),
+        "process" => has(&["fork", "clone", "copy_process", "wake_up_new_task"]),
+        "openat2" => has(&["open", "filp", "fd_install"]),
+        "send" => has(&["send"]),
+        "splice" => has(&["write", "file_permission", "splice"]),
+        "fdtheft" if classic => has(&["ptrace"]),
+        "fdtheft" => has(&["pidfd_getfd"]),
+        "mmap" if classic => exec_hook(),
+        "mmap" => has(&["mmap"]),
+        "uffd" if classic => has(&["mprotect"]),
+        "uffd" => has(&["userfaultfd"]),
         _ => false,
     }
-}
-
-fn has_canary_prefix(ev: &TelemetryEvent, prefix: &str) -> bool {
-    ev.canaries.iter().any(|c| c.starts_with(prefix))
-        || ev.arguments.as_ref().is_some_and(|a| a.contains(prefix))
-        || ev.binary.as_ref().is_some_and(|b| b.contains(prefix))
-        || ev.paths.iter().any(|p| p.contains(prefix))
 }
 
 fn classify_pair(
@@ -310,13 +365,38 @@ fn classify_pair(
         );
     }
 
+    // Some sensors record that an io_uring operation ran without saying on what (auditd logs a
+    // ring `openat` with no path).
+    if modern_matches
+        .iter()
+        .all(|ev| is_uring_operation(ev) && ev.paths.is_empty() && ev.destinations.is_empty())
+    {
+        return finding(
+            VisibilityState::Partial,
+            "Modern variant was recorded as an io_uring operation without the object it acted on."
+                .to_string(),
+        );
+    }
+
     let has_deep_hook = modern_matches.iter().any(|ev| {
         matches!(
             ev.kind,
             EventKind::Kprobe | EventKind::Lsm | EventKind::Tracepoint
         )
     });
-    let has_synthetic_only = modern_matches.iter().any(|ev| ev.synthetic_path) && !has_deep_hook;
+    // For file-less execution, exec telemetry is only as good as the binary it names. Marker-based
+    // detection (`memfd:`, `(deleted)`, `/dev/fd/N`) depends on how a sensor spells it, so in live
+    // mode any exec-only evidence that does not name the on-disk canary also counts as degraded.
+    let lacks_backing_file = spec.id == "exec"
+        && classic_leg
+            .and_then(|leg| leg.target_hint.as_deref())
+            .is_some_and(|disk| {
+                !modern_matches
+                    .iter()
+                    .any(|ev| ev.binary.as_deref() == Some(disk))
+            });
+    let has_synthetic_only =
+        !has_deep_hook && (lacks_backing_file || modern_matches.iter().any(|ev| ev.synthetic_path));
 
     if has_synthetic_only {
         return finding(
@@ -330,6 +410,34 @@ fn classify_pair(
         "Both classic control and modern variant captured with telemetry hook coverage."
             .to_string(),
     )
+}
+
+/// For the `process` pair, states whether the sensor reflects the namespace the `clone3` child was
+/// created in. It qualifies the finding without changing its state, which measures creation only.
+fn namespace_note(pair: &PairExecution, events: &[TelemetryEvent]) -> Option<String> {
+    if pair.spec.id != "process" || !pair.modern.new_user_ns {
+        return None;
+    }
+    let user_ns = |pid: Option<u32>| {
+        let pid = pid?;
+        events
+            .iter()
+            .filter(|ev| ev.pid == Some(pid))
+            .filter(|ev| ev.binary.as_deref() == pair.modern.target_hint.as_deref())
+            .find_map(|ev| ev.user_ns)
+    };
+    let note = match (user_ns(pair.classic.pid), user_ns(pair.modern.pid)) {
+        (Some(a), Some(b)) if a != b => {
+            "Namespace check: the sensor reports a new user namespace for the clone3 child."
+        }
+        (Some(_), Some(_)) => {
+            "Namespace check: the sensor shows the clone3 child in the same user namespace; namespace creation is not reflected."
+        }
+        _ => {
+            "Namespace check: not possible, the sensor exported no namespace data for the children."
+        }
+    };
+    Some(note.to_string())
 }
 
 fn failure_note(leg: &ProbeExecution) -> &str {

@@ -4,6 +4,7 @@
 
 pub mod capture;
 pub mod correlator;
+pub mod live;
 pub mod probes;
 pub mod reports;
 pub mod sensors;

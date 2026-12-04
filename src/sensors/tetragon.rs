@@ -12,7 +12,9 @@
 //! unexpected JSON type is treated as absent instead of failing the whole stream, and duplicate
 //! keys resolve to the last occurrence. Large files are streamed in blocks and parsed in parallel.
 
-use super::{EventKind, TelemetryEvent, TelemetrySensor};
+use super::{
+    EventKind, TelemetryEvent, TelemetrySensor, collect_canaries, is_path_like, is_synthetic,
+};
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
@@ -215,6 +217,7 @@ struct RawProcess {
     pid: Option<u64>,
     binary: Option<String>,
     arguments: Option<String>,
+    user_ns: Option<u64>,
 }
 
 #[derive(Default)]
@@ -224,6 +227,7 @@ struct RawArg {
     binprm_path: Option<String>,
     sock_daddr: Option<String>,
     sock_dport: Option<u64>,
+    sockaddr: RawSockAddr,
     int_values: [Option<i64>; INT_ARG_KEYS.len()],
 }
 
@@ -258,6 +262,7 @@ impl RawRoot {
         let pid = process.pid.and_then(|n| u32::try_from(n).ok());
         let binary = process.binary;
         let arguments = process.arguments;
+        let user_ns = process.user_ns;
 
         let function_name = match kind {
             EventKind::Tracepoint => match (subsys, event) {
@@ -289,6 +294,9 @@ impl RawRoot {
             if let (Some(ip), Some(port)) = (arg.sock_daddr, arg.sock_dport) {
                 destinations.push(format!("{ip}:{port}"));
             }
+            if let (Some(ip), Some(port)) = (arg.sockaddr.addr, arg.sockaddr.port) {
+                destinations.push(format!("{ip}:{port}"));
+            }
             int_args.extend(arg.int_values.into_iter().flatten());
         }
         int_args.extend(ret.int_values.into_iter().flatten());
@@ -316,69 +324,8 @@ impl RawRoot {
             canaries,
             synthetic_path,
             int_args,
+            user_ns,
         })
-    }
-}
-
-fn is_path_like(s: &str) -> bool {
-    s.starts_with('/') || s.contains(".canary") || s.contains("memfd:")
-}
-
-/// File-less execution shows up as a `memfd:` name, a `(deleted)` inode, or — for
-/// `execveat(fd, "", AT_EMPTY_PATH)` as reported by Tetragon 1.8 — a `/dev/fd/N` path.
-fn is_synthetic(binary: Option<&str>, paths: &[String]) -> bool {
-    let synthetic = |s: &str| {
-        s.contains("memfd:")
-            || s.contains("(deleted)")
-            || s.starts_with("/dev/fd/")
-            || s.starts_with("/proc/self/fd/")
-    };
-    binary.is_some_and(synthetic) || paths.iter().any(|p| synthetic(p))
-}
-
-fn collect_canaries(
-    binary: Option<&str>,
-    arguments: Option<&str>,
-    paths: &[String],
-    string_args: &[String],
-    explicit: Option<String>,
-) -> Vec<String> {
-    let mut canaries = Vec::new();
-    for text in binary
-        .into_iter()
-        .chain(arguments)
-        .chain(paths.iter().map(String::as_str))
-        .chain(string_args.iter().map(String::as_str))
-    {
-        extract_canaries_from_str(text, &mut canaries);
-    }
-    if let Some(explicit) = explicit {
-        push_unique(&mut canaries, explicit);
-    }
-    canaries
-}
-
-fn extract_canaries_from_str(input: &str, out: &mut Vec<String>) {
-    let mut rest = input;
-    while let Some(start) = rest.find("tg-") {
-        let slice = &rest[start..];
-        let end = slice
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-            .unwrap_or(slice.len());
-        let token = &slice[..end];
-        if token.split('-').count() >= 4 && !out.iter().any(|c| c == token) {
-            out.push(token.to_string());
-        }
-        if end == 0 {
-            break;
-        }
-        rest = &slice[end..];
-    }
-}
-
-fn push_unique(vec: &mut Vec<String>, item: String) {
-    if !vec.contains(&item) {
-        vec.push(item);
     }
 }
 
@@ -538,7 +485,12 @@ impl LenientScalar for u64 {
     }
 }
 
+/// Numeric hook arguments. Tetragon encodes 64-bit values (`size_arg`, `long_arg`) as JSON strings,
+/// following the protobuf JSON mapping.
 impl LenientScalar for i64 {
+    fn from_str(v: &str) -> Option<Self> {
+        v.parse().ok()
+    }
     fn from_u64(v: u64) -> Option<Self> {
         i64::try_from(v).ok()
     }
@@ -654,13 +606,41 @@ impl FromMap for RawPayload {
 }
 
 impl FromMap for RawProcess {
-    const FIELDS: &'static [&'static str] = &["pid", "binary", "arguments"];
+    const FIELDS: &'static [&'static str] = &["pid", "binary", "arguments", "ns"];
     fn set<'de, A: MapAccess<'de>>(&mut self, field: usize, map: &mut A) -> Result<(), A::Error> {
         match field {
             0 => self.pid = lenient(map)?,
             1 => self.binary = lenient(map)?,
-            _ => self.arguments = lenient(map)?,
+            2 => self.arguments = lenient(map)?,
+            _ => self.user_ns = map.next_value::<Obj<RawNamespaces>>()?.0.user_inum,
         }
+        Ok(())
+    }
+}
+
+/// `process.ns` as exported with `--enable-process-ns`: only the user namespace inode is kept.
+#[derive(Default)]
+struct RawNamespaces {
+    user_inum: Option<u64>,
+}
+
+impl FromMap for RawNamespaces {
+    const FIELDS: &'static [&'static str] = &["user"];
+    fn set<'de, A: MapAccess<'de>>(&mut self, _: usize, map: &mut A) -> Result<(), A::Error> {
+        self.user_inum = map.next_value::<Obj<RawNamespace>>()?.0.inum;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RawNamespace {
+    inum: Option<u64>,
+}
+
+impl FromMap for RawNamespace {
+    const FIELDS: &'static [&'static str] = &["inum"];
+    fn set<'de, A: MapAccess<'de>>(&mut self, _: usize, map: &mut A) -> Result<(), A::Error> {
+        self.inum = lenient(map)?;
         Ok(())
     }
 }
@@ -695,6 +675,24 @@ impl FromMap for RawSockArg {
     }
 }
 
+/// `sockaddr_arg`: the destination passed to the `socket_connect` LSM hook.
+#[derive(Default)]
+struct RawSockAddr {
+    addr: Option<String>,
+    port: Option<u64>,
+}
+
+impl FromMap for RawSockAddr {
+    const FIELDS: &'static [&'static str] = &["addr", "port"];
+    fn set<'de, A: MapAccess<'de>>(&mut self, field: usize, map: &mut A) -> Result<(), A::Error> {
+        match field {
+            0 => self.addr = lenient(map)?,
+            _ => self.port = lenient(map)?,
+        }
+        Ok(())
+    }
+}
+
 impl FromMap for RawArg {
     const FIELDS: &'static [&'static str] = &[
         "string_arg",
@@ -705,6 +703,7 @@ impl FromMap for RawArg {
         INT_ARG_KEYS[2],
         INT_ARG_KEYS[3],
         "linux_binprm_arg",
+        "sockaddr_arg",
     ];
     fn set<'de, A: MapAccess<'de>>(&mut self, field: usize, map: &mut A) -> Result<(), A::Error> {
         match field {
@@ -716,6 +715,7 @@ impl FromMap for RawArg {
                 self.sock_dport = sock.dport;
             }
             7 => self.binprm_path = map.next_value::<Obj<RawFileArg>>()?.0.path,
+            8 => self.sockaddr = map.next_value::<Obj<RawSockAddr>>()?.0,
             n => self.int_values[n - 3] = lenient(map)?,
         }
         Ok(())
@@ -759,6 +759,11 @@ mod tests {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         };
+        let user_ns = process
+            .and_then(|p| p.get("ns"))
+            .and_then(|n| n.get("user"))
+            .and_then(|u| u.get("inum"))
+            .and_then(Value::as_u64);
         let binary = s(process, "binary");
         let arguments = s(process, "arguments");
         let policy_name = s(Some(payload), "policy_name");
@@ -798,8 +803,15 @@ mod tests {
                         destinations.push(format!("{ip}:{port}"));
                     }
                 }
+                if let Some(sock) = arg.get("sockaddr_arg") {
+                    let addr = sock.get("addr").and_then(Value::as_str);
+                    let port = sock.get("port").and_then(Value::as_u64);
+                    if let (Some(ip), Some(port)) = (addr, port) {
+                        destinations.push(format!("{ip}:{port}"));
+                    }
+                }
                 for key in INT_ARG_KEYS {
-                    if let Some(n) = arg.get(key).and_then(Value::as_i64) {
+                    if let Some(n) = arg.get(key).and_then(int_value) {
                         int_args.push(n);
                     }
                 }
@@ -807,7 +819,7 @@ mod tests {
         }
         if let Some(ret) = payload.get("return") {
             for key in INT_ARG_KEYS {
-                if let Some(n) = ret.get(key).and_then(Value::as_i64) {
+                if let Some(n) = ret.get(key).and_then(int_value) {
                     int_args.push(n);
                 }
             }
@@ -834,7 +846,13 @@ mod tests {
             canaries,
             synthetic_path,
             int_args,
+            user_ns,
         })
+    }
+
+    fn int_value(v: &Value) -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     }
 
     fn reference_parse(content: &str) -> Result<Vec<TelemetryEvent>, String> {
@@ -875,6 +893,9 @@ mod tests {
     /// Random JSON value of any type, biased towards values relevant to the parser.
     fn random_value(rng: &mut Rng, depth: u32) -> Value {
         let strings = [
+            "45056",
+            "-7",
+            "18446744073709551615",
             "/usr/bin/ls",
             "tg-exec-modern-abc123",
             "/tmp/tg-io-classic-9f.canary",
@@ -937,6 +958,12 @@ mod tests {
             }
         }
         process.insert("cap".into(), random_value(rng, 0));
+        if rng.chance(40) {
+            let inum = Value::from(4_026_531_800 + rng.next() % 100);
+            let user = serde_json::json!({ "inum": maybe(rng, inum), "is_host": true });
+            let ns = serde_json::json!({ "uts": { "inum": 1 }, "user": maybe(rng, user) });
+            process.insert("ns".into(), maybe(rng, ns));
+        }
 
         let mut args = Vec::new();
         for _ in 0..rng.next() % 4 {
@@ -964,6 +991,13 @@ mod tests {
                             serde_json::json!({ "daddr": d, "dport": p, "family": "AF_INET" }),
                         ),
                     );
+                }
+                3 if rng.chance(50) => {
+                    let port = Value::from(rng.next() % 70_000);
+                    let addr = maybe(rng, Value::from("127.0.0.1"));
+                    let port = maybe(rng, port);
+                    let sockaddr = serde_json::json!({ "addr": addr, "port": port });
+                    arg.insert("sockaddr_arg".into(), maybe(rng, sockaddr));
                 }
                 3 => {
                     let key = *rng.pick(&INT_ARG_KEYS);
@@ -1120,6 +1154,14 @@ mod tests {
         let line = r#"{"process_kprobe":{"process":{"pid":10},"function_name":"__x64_sys_process_vm_writev","args":[{"int_arg":20103},{"size_arg":64},{"long_arg":-1}]}}"#;
         let ev = fast_parse(line).unwrap();
         assert_eq!(ev[0].int_args, vec![20103, 64, -1]);
+        let line = r#"{"process_lsm":{"function_name":"socket_connect","args":[{"sockaddr_arg":{"family":"AF_INET","addr":"127.0.0.1","port":4444}}]}}"#;
+        assert_eq!(
+            fast_parse(line).unwrap()[0].destinations,
+            vec!["127.0.0.1:4444"]
+        );
+        // Tetragon writes 64-bit values as strings.
+        let line = r#"{"process_kprobe":{"args":[{"size_arg":"45056"},{"long_arg":"-2"},{"size_arg":"18446744073709551615"}]}}"#;
+        assert_eq!(fast_parse(line).unwrap()[0].int_args, vec![45056, -2]);
     }
 
     #[test]

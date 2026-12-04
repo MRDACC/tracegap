@@ -1,6 +1,6 @@
 services:
   tetragon:
-    image: quay.io/cilium/tetragon:v1.8.0
+    image: ${TETRAGON_IMAGE:-quay.io/cilium/tetragon:v1.8.0}
     container_name: tracegap-tetragon
     privileged: true
     pid: host
@@ -8,6 +8,11 @@ services:
     command:
       - --export-filename=/var/run/cilium/tetragon/tetragon.log
       - --export-file-perm=644
+      # With host networking, the default gRPC API (localhost:54321, no TLS) and health server
+      # would be reachable by every local user: keep gRPC on a root-only socket inside the
+      # container and disable the health server.
+      - --server-address=unix:///var/run/tetragon/tetragon.sock
+      - --health-server-address=
       - --tracing-policy-dir=/etc/tetragon/tetragon.tp.d
       - --enable-process-cred=true
       - --enable-process-ns=true

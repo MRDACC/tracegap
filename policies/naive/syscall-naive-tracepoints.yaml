@@ -4,18 +4,48 @@ metadata:
   name: tracegap-naive-syscall-tracepoints
   annotations:
     tracegap.io/profile: "naive"
-    description: "Naive policy: classic openat/connect syscall-entry tracepoints (io_uring bypasses both)."
+    description: "Naive policy: classic openat/connect/sendto/write syscall-entry tracepoints."
 spec:
+  # Integer arguments declare their width explicitly: with `int`, Tetragon 1.6/1.7 report 0.
   # Tetragon tracepoint arg indexes count every field of the tracepoint format, including the
-  # common_* header (see /sys/kernel/tracing/events/syscalls/<event>/format).
+  # common_* header (see /sys/kernel/tracing/events/syscalls/<event>/format); validate them on a
+  # new kernel with scripts/check_tracepoints.py.
+  #
+  # The selectors only cut system-wide lab noise down to what the probes produce: canary files, and
+  # the fixed descriptor numbers TraceGap uses (src/probes/sys.rs).
   tracepoints:
     - subsystem: "syscalls"
       event: "sys_enter_openat"
       args:
         - index: 6 # filename
           type: "string"
+      selectors:
+        - matchArgs:
+            - index: 6
+              operator: "Postfix"
+              values: [".canary"]
     - subsystem: "syscalls"
       event: "sys_enter_connect"
       args:
         - index: 5 # fd
-          type: "int"
+          type: "uint64"
+    - subsystem: "syscalls"
+      event: "sys_enter_sendto"
+      args:
+        - index: 5 # fd
+          type: "uint64"
+      selectors:
+        - matchArgs:
+            - index: 5
+              operator: "Equal"
+              values: ["720", "721"]
+    - subsystem: "syscalls"
+      event: "sys_enter_write"
+      args:
+        - index: 5 # fd
+          type: "uint64"
+      selectors:
+        - matchArgs:
+            - index: 5
+              operator: "Equal"
+              values: ["730", "731"]

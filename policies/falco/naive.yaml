@@ -1,0 +1,60 @@
+# TraceGap naive profile for Falco 0.45: classic syscalls only.
+#
+#   falco -r policies/falco/naive.yaml -U -o base_syscalls.all=true -o rule_matching=all \
+#         -o json_output=true -o file_output.enabled=true -o file_output.filename=/var/log/falco/tracegap.json \
+#         -o file_output.keep_alive=false
+#
+# These are lab telemetry rules, not detections: they report the syscalls of TraceGap's own
+# processes. TraceGap reads only `output_fields`, so each rule lists the fields it needs. Never add
+# %evt.args to an execve rule: Falco would write the process environment into the log.
+
+- macro: tracegap_process
+  condition: (proc.name startswith tracegap or proc.pname startswith tracegap or proc.exepath contains "memfd:")
+
+- rule: TraceGap exec
+  desc: TraceGap lab telemetry (exec)
+  condition: (evt.type=execve) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap open
+  desc: TraceGap lab telemetry (open)
+  condition: (evt.type=openat) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap connect
+  desc: TraceGap lab telemetry (connect)
+  condition: (evt.type=connect) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap ptrace
+  desc: TraceGap lab telemetry (ptrace)
+  condition: (evt.type=ptrace) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num request=%evt.rawarg.request pid=%evt.rawarg.pid"
+  priority: NOTICE
+
+- rule: TraceGap clone
+  desc: TraceGap lab telemetry (clone)
+  condition: (evt.type=clone) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap sendto
+  desc: TraceGap lab telemetry (sendto)
+  condition: (evt.type=sendto and fd.num in (720, 721)) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap write
+  desc: TraceGap lab telemetry (write)
+  condition: (evt.type=write and fd.num in (730, 731)) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num"
+  priority: NOTICE
+
+- rule: TraceGap mprotect
+  desc: TraceGap lab telemetry (mprotect)
+  condition: (evt.type=mprotect and evt.rawarg.length=45056) and tracegap_process
+  output: "evt=%evt.type pid=%proc.pid exe=%proc.exepath args=%proc.args res=%evt.rawres fd=%fd.name fdnum=%fd.num length=%evt.rawarg.length"
+  priority: NOTICE

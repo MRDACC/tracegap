@@ -40,6 +40,8 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!("fork failed: {}", std::io::Error::last_os_error())),
         };
@@ -73,6 +75,8 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: Some(pid as u32),
                 target_hint: Some(format!("pid:{pid}")),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -91,6 +95,8 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(pid as u32),
             target_hint: Some(format!("pid:{pid}")),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(note),
         };
@@ -132,6 +138,8 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
         canary: canary.to_string(),
         pid: Some(pid as u32),
         target_hint: Some(format!("pid:{pid}")),
+        syscall_arg: None,
+        new_user_ns: false,
         succeeded: poke_err.is_none() && exit_res == Ok(0),
         notes: poke_err.or_else(|| exit_res.err()),
     }
@@ -148,6 +156,8 @@ fn run_modern_process_vm_writev(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!("pipe failed: {}", std::io::Error::last_os_error())),
         };
@@ -170,6 +180,8 @@ fn run_modern_process_vm_writev(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!("fork failed: {}", std::io::Error::last_os_error())),
         };
@@ -231,6 +243,8 @@ fn run_modern_process_vm_writev(canary: &str) -> ProbeExecution {
         canary: canary.to_string(),
         pid: Some(pid as u32),
         target_hint: Some(format!("pid:{pid}")),
+        syscall_arg: None,
+        new_user_ns: false,
         succeeded: write_err.is_none() && exit_res == Ok(0),
         notes: write_err.or_else(|| exit_res.err()),
     }

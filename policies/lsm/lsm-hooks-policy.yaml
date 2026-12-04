@@ -1,0 +1,79 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-lsm-hooks
+  annotations:
+    tracegap.io/profile: "lsm"
+    description: "Hardened coverage built on BPF-LSM hooks: stable security interfaces instead of kernel symbols."
+spec:
+  # Requires "bpf" in /sys/kernel/security/lsm (kernel parameter lsm=...,bpf). Unlike kprobes, these
+  # hooks do not depend on which functions the compiler inlined. Every LSM hook needs a selector:
+  # without one Tetragon v1.8 loads it but never posts events (hence the explicit "Post" actions).
+  # The other selectors only cut lab noise.
+  lsmhooks:
+    - hook: "bprm_check_security"
+      args:
+        - index: 0
+          type: "linux_binprm"
+      selectors:
+        - matchActions:
+            - action: "Post"
+    - hook: "file_open"
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values: [".canary"]
+    # write(2) and splice(2) both pass this check (mask 2 = MAY_WRITE).
+    - hook: "file_permission"
+      args:
+        - index: 0
+          type: "file"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values: [".canary"]
+            - index: 1
+              operator: "Equal"
+              values: ["2"]
+    - hook: "socket_connect"
+      args:
+        - index: 1
+          type: "sockaddr"
+      selectors:
+        - matchBinaries:
+            - operator: "Postfix"
+              values: ["/tracegap"]
+    - hook: "socket_sendmsg"
+      args:
+        - index: 0
+          type: "socket"
+      selectors:
+        - matchBinaries:
+            - operator: "Postfix"
+              values: ["/tracegap"]
+    # 5 = PROT_READ|PROT_EXEC.
+    - hook: "mmap_file"
+      args:
+        - index: 0
+          type: "file"
+        - index: 1
+          type: "uint64"
+      selectors:
+        - matchBinaries:
+            - operator: "Postfix"
+              values: ["/tracegap"]
+          matchArgs:
+            - index: 1
+              operator: "Equal"
+              values: ["5"]
+    - hook: "ptrace_traceme"
+      selectors:
+        - matchActions:
+            - action: "Post"

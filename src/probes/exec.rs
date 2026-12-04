@@ -33,6 +33,8 @@ fn run_classic_execve(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -48,6 +50,8 @@ fn run_classic_execve(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("invalid canary binary path: {err}")),
             };
@@ -63,6 +67,8 @@ fn run_classic_execve(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: Some(canary_bin.display().to_string()),
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -75,6 +81,8 @@ fn run_classic_execve(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(pid),
             target_hint: Some(canary_bin.display().to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: true,
             notes: None,
         },
@@ -84,6 +92,8 @@ fn run_classic_execve(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: Some(canary_bin.display().to_string()),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(err),
         },
@@ -101,6 +111,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(err),
             };
@@ -116,6 +128,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("failed to read {}: {err}", canary_bin.display())),
             };
@@ -132,6 +146,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
                 canary: canary.to_string(),
                 pid: None,
                 target_hint: None,
+                syscall_arg: None,
+                new_user_ns: false,
                 succeeded: false,
                 notes: Some(format!("invalid memfd name: {err}")),
             };
@@ -147,6 +163,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(format!(
                 "memfd_create failed: {}",
@@ -165,6 +183,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: None,
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(err),
         };
@@ -185,6 +205,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: Some(pid),
             target_hint: Some(format!("/memfd:{memfd_name}")),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: true,
             notes: None,
         },
@@ -194,6 +216,8 @@ fn run_modern_memfd_execveat(canary: &str) -> ProbeExecution {
             canary: canary.to_string(),
             pid: None,
             target_hint: Some(format!("/memfd:{memfd_name}")),
+            syscall_arg: None,
+            new_user_ns: false,
             succeeded: false,
             notes: Some(err),
         },
@@ -218,7 +242,10 @@ fn write_all_fd(fd: libc::c_int, mut buf: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn fork_and_execve(path: &std::ffi::CString, args: &[std::ffi::CString]) -> Result<u32, String> {
+pub(crate) fn fork_and_execve(
+    path: &std::ffi::CString,
+    args: &[std::ffi::CString],
+) -> Result<u32, String> {
     let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|s| s.as_ptr()).collect();
     ptrs.push(std::ptr::null());
     let env_null: [*const libc::c_char; 1] = [std::ptr::null()];

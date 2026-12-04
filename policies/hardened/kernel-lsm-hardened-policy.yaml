@@ -6,9 +6,9 @@ metadata:
     tracegap.io/profile: "hardened"
     description: "Hardened policy hooking kernel primitives shared by the classic and modern paths."
 spec:
-  # Hook choice was validated on a live Tetragon v1.8.0 / Linux 7.3 (Clang ThinLTO) host.
-  # security_file_open, do_dentry_open and security_file_post_open are inlined there and never fire;
-  # BPF-LSM hooks (lsmhooks: file_open) loaded but emitted no events.
+  # Hook choice was validated on live Tetragon (see the README, "Validated lab results").
+  # security_file_open, do_dentry_open and security_file_post_open are inlined on Clang ThinLTO
+  # kernels and never fire there. The `.canary` selectors only cut lab noise.
   kprobes:
     # Execution: both execve(disk ELF) and execveat(memfd) go through the bprm LSM check.
     - call: "security_bprm_check"
@@ -16,13 +16,31 @@ spec:
       args:
         - index: 0
           type: "linux_binprm"
-    # File I/O: openat(2) and IORING_OP_OPENAT both install the new descriptor with fd_install,
-    # whose `struct file` already carries the resolved path.
+    # File open: openat, openat2 and IORING_OP_OPENAT all install the new descriptor with
+    # fd_install, whose `struct file` already carries the resolved path.
     - call: "fd_install"
       syscall: false
       args:
         - index: 1
           type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Postfix"
+              values: [".canary"]
+    # File writes through splice(2) reach the filesystem here, not through the write syscall (which
+    # is covered by sys_enter_write in the tracepoint policy). vfs_write, security_file_permission
+    # and file_modified are inlined on the validation kernel.
+    - call: "iter_file_splice_write"
+      syscall: false
+      args:
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Postfix"
+              values: [".canary"]
     # Network: tcp_connect sees the final 4-tuple for connect(2) and IORING_OP_CONNECT alike
     # (tcp_v4_connect is hooked before the destination is set and reports 0.0.0.0:0).
     - call: "tcp_connect"
@@ -30,11 +48,67 @@ spec:
       args:
         - index: 0
           type: "sock"
+    # Data leaving a TCP socket, whether by send(2) or IORING_OP_SEND (tcp_sendmsg itself is
+    # inlined on the validation kernel; both paths call the locked variant).
+    - call: "tcp_sendmsg_locked"
+      syscall: false
+      args:
+        - index: 0
+          type: "sock"
     # Memory: the classic leg's PTRACE_TRACEME (emitted by the traced child) ...
     - call: "security_ptrace_traceme"
       syscall: false
-    # ... and the modern cross-process write, carrying the target PID.
-    - call: "__x64_sys_process_vm_writev"
+    # ... other ptrace requests, with the target PID ...
+    - call: "sys_ptrace"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+    # ... the cross-process write, carrying the target PID ...
+    - call: "sys_process_vm_writev"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+    # ... and descriptor theft, which needs no ptrace(2) call at all.
+    - call: "sys_pidfd_getfd"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+    # Executable mappings (reflective loading). A memfd's path is not resolved here, so lab noise
+    # is cut by protection (5 = PROT_READ|PROT_EXEC) and to TraceGap's own binary.
+    - call: "security_mmap_file"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+        - index: 1
+          type: "uint64"
+      selectors:
+        - matchBinaries:
+            - operator: "Postfix"
+              values: ["/tracegap"]
+          matchArgs:
+            - index: 1
+              operator: "Equal"
+              values: ["5"]
+    # Memory protection changes and userfaultfd setup.
+    - call: "sys_mprotect"
+      syscall: true
+      args:
+        - index: 1
+          type: "size_t"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values: ["45056"]
+    - call: "sys_userfaultfd"
       syscall: true
       args:
         - index: 0

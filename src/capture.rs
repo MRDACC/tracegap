@@ -12,6 +12,7 @@
 use crate::correlator;
 use crate::probes::PairExecution;
 use crate::sensors::TelemetryEvent;
+use crate::sensors::{self, TelemetrySensor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
@@ -74,41 +75,49 @@ pub fn read_header(path: &Path) -> Result<Option<CaptureHeader>, String> {
     Ok(Some(line.tracegap_capture))
 }
 
-/// Selects the raw sensor lines worth keeping in a capture: events from the run's own process
+/// Selects the raw sensor records worth keeping in a capture: events from the run's own process
 /// tree (orchestrator and probe children) plus any event that is evidence for a probe leg.
 /// Unrelated host activity is dropped, which keeps captures small and free of other processes'
-/// data. Lines the parser cannot normalize are dropped too.
-pub fn select_capture_lines<'a>(
-    raw: &'a str,
+/// data. Records the sensor cannot normalize are dropped too.
+pub fn select_capture_records(
+    raw: &str,
     header: &CaptureHeader,
-    parse_line: impl Fn(&str) -> Option<TelemetryEvent>,
-) -> Vec<&'a str> {
+    sensor: &dyn TelemetrySensor,
+) -> Vec<String> {
     let mut pids: HashSet<u32> = HashSet::from([header.orchestrator_pid]);
     for pair in &header.executions {
         pids.extend(pair.classic.pid);
         pids.extend(pair.modern.pid);
     }
-    raw.lines()
-        .filter(|line| {
-            let Some(ev) = parse_line(line) else {
-                return false;
-            };
-            ev.pid.is_some_and(|p| pids.contains(&p))
-                || header.executions.iter().any(|pair| {
-                    correlator::is_leg_evidence(&ev, &pair.classic)
-                        || correlator::is_leg_evidence(&ev, &pair.modern)
-                })
-        })
-        .collect()
+    let relevant = |ev: &TelemetryEvent| {
+        ev.pid.is_some_and(|p| pids.contains(&p))
+            || header.executions.iter().any(|pair| {
+                correlator::is_leg_evidence(ev, &pair.classic)
+                    || correlator::is_leg_evidence(ev, &pair.modern)
+            })
+    };
+    let mut records = sensor.records(raw);
+    records.retain(|record| {
+        sensor
+            .parse_jsonl_str(record)
+            .is_ok_and(|events| events.iter().any(relevant))
+    });
+    records
 }
 
 /// Correlates a file offline: a capture replays the live rules against its recorded executions;
 /// a plain sensor log falls back to canary-token correlation.
 pub fn correlate_path(
-    sensor: &impl crate::sensors::TelemetrySensor,
+    sensor: &dyn TelemetrySensor,
     path: &Path,
 ) -> Result<correlator::CorrelationReport, String> {
     let header = read_header(path)?;
+    // A capture knows which sensor produced it.
+    let recorded = match &header {
+        Some(h) if h.sensor != sensor.name() => Some(sensors::by_name(&h.sensor)?),
+        _ => None,
+    };
+    let sensor = recorded.as_deref().unwrap_or(sensor);
     let events = sensor.read_jsonl_file(path)?;
     Ok(match header {
         Some(header) => {

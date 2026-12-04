@@ -30,12 +30,24 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn list_probes_prints_the_five_pairs() {
+fn list_probes_prints_every_pair() {
     let out = tracegap(&["list-probes"]);
     assert!(out.status.success());
     let text = stdout(&out);
-    assert_eq!(text.lines().count(), 5);
-    for id in ["[exec]", "[io]", "[net]", "[memory]", "[process]"] {
+    assert_eq!(text.lines().count(), 11);
+    for id in [
+        "[exec]",
+        "[io]",
+        "[net]",
+        "[memory]",
+        "[process]",
+        "[openat2]",
+        "[send]",
+        "[splice]",
+        "[fdtheft]",
+        "[mmap]",
+        "[uffd]",
+    ] {
         assert!(text.contains(id), "{text}");
     }
 }
@@ -51,7 +63,7 @@ fn correlate_json_output_is_valid() {
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
     let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(json["summary"]["detected"], 5);
+    assert_eq!(json["summary"]["detected"], 11);
     assert_eq!(json["summary"]["blind_spot"], 0);
 }
 
@@ -137,6 +149,7 @@ fn run_with_events_ignores_partial_trailing_line() {
         "run",
         "--pair",
         "net",
+        "--allow-pid-namespace",
         "--events",
         log.to_str().unwrap(),
         "--settle-ms",
@@ -214,6 +227,7 @@ fn saved_capture_replays_to_the_same_report() {
     let capture = dir.join("run.capture.jsonl");
     let live = tracegap(&[
         "run",
+        "--allow-pid-namespace",
         "--events",
         log.to_str().unwrap(),
         "--settle-ms",
@@ -242,5 +256,48 @@ fn saved_capture_replays_to_the_same_report() {
     // --save-capture without --events is a usage error.
     let out = tracegap(&["run", "--save-capture", capture.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sensor_flag_reads_raw_logs_and_rejects_unknown_names() {
+    let bin = env!("CARGO_BIN_EXE_tracegap");
+    let dir = std::env::temp_dir().join(format!("tracegap-sensor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.log");
+    std::fs::write(
+        &log,
+        "type=SYSCALL msg=audit(1.0:1): arch=c000003e syscall=42 pid=1\n\
+         type=PATH msg=audit(1.0:1): item=0 name=\"/tmp/tg-net-classic-abc.canary\"\n",
+    )
+    .unwrap();
+    let run = |sensor: &str| {
+        std::process::Command::new(bin)
+            .args([
+                "correlate",
+                "--sensor",
+                sensor,
+                "--format",
+                "json",
+                "--input",
+            ])
+            .arg(&log)
+            .output()
+            .unwrap()
+    };
+    let out = run("auditd");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["sensor"], "auditd");
+    assert_eq!(json["total_events_parsed"], 1);
+
+    let wrong = run("falco");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("line 1 of Falco stream"));
+    assert_eq!(run("sysmon").status.code(), Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }

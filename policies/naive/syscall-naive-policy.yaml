@@ -6,23 +6,24 @@ metadata:
     tracegap.io/profile: "naive"
     description: "Naive policy hooking only classic syscall entry points (exposes modern kernel blind spots)."
 spec:
-  # Note: __x64_sys_openat and __x64_sys_connect are deliberately absent. On kernels whose syscall
-  # dispatcher (x64_sys_call) inlines the wrappers — e.g. Clang ThinLTO builds — kprobes on them never
-  # fire. Those two baselines use the stable syscall tracepoints in syscall-naive-tracepoints.yaml.
+  # openat, connect, sendto and write are deliberately absent: on kernels whose syscall dispatcher
+  # (x64_sys_call) inlines the wrappers — e.g. Clang ThinLTO builds — kprobes on some of them never
+  # fire. Those baselines use the stable syscall tracepoints in syscall-naive-tracepoints.yaml.
+  # `sys_*` with `syscall: true` is prefixed per architecture by Tetragon.
   kprobes:
-    - call: "__x64_sys_execve"
+    - call: "sys_execve"
       syscall: true
       args:
         - index: 0
           type: "string"
-    - call: "__x64_sys_ptrace"
+    - call: "sys_ptrace"
       syscall: true
       args:
         - index: 0
           type: "int"
         - index: 1
           type: "int"
-    - call: "__x64_sys_clone"
+    - call: "sys_clone"
       syscall: true
       # The return value is the child PID, which lets TraceGap attribute the fork to a probe leg.
       return: true
@@ -32,3 +33,14 @@ spec:
       returnArg:
         index: 0
         type: "int"
+    - call: "sys_mprotect"
+      syscall: true
+      args:
+        - index: 1
+          type: "size_t"
+      selectors:
+        # Lab noise filter: the length used by the TraceGap probe (11 pages).
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values: ["45056"]

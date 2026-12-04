@@ -1,0 +1,43 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-lsm-syscalls
+  annotations:
+    tracegap.io/profile: "lsm"
+    description: "Syscalls whose LSM hooks do not carry what is needed to attribute them (target PID, flags)."
+spec:
+  kprobes:
+    - call: "sys_ptrace"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+    - call: "sys_process_vm_writev"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+    - call: "sys_pidfd_getfd"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+    - call: "sys_mprotect"
+      syscall: true
+      args:
+        - index: 1
+          type: "size_t"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values: ["45056"]
+    - call: "sys_userfaultfd"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"

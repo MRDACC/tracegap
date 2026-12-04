@@ -1,129 +1,73 @@
 # Follow-up: estado atual e próximos passos
 
-Última atualização: 2026-12-04. Este documento resume o que foi feito na revisão de dezembro de 2026 e lista o que falta fazer, por prioridade. Marca as caixas à medida que fores avançando.
+Última atualização: 2026-12-04 (versão 0.2.0). Resume o que está feito e o que ainda falta. O detalhe das mudanças está no [CHANGELOG](../CHANGELOG.md) e os resultados em *Validated Lab Results* no README.
 
 ---
 
-## 1. Ponto de situação (o que já está feito)
+## 1. Feito
 
-### Qualidade e correção
-- [x] 9 bugs corrigidos na primeira revisão:
-  - a app podia bloquear para sempre (`net`, `ptrace`);
-  - blind spots falsos quando a sonda não corre;
-  - PID do alvo ignorado no `memory`;
-  - eventos contados no par errado;
-  - linhas parciais no modo live;
-  - códigos de cor em ficheiros;
-  - caminhos do SARIF;
-  - caminho do log no README.
-- [x] Parser do Tetragon ~8× mais rápido e com ~4× menos memória (log de 300 MB: 1,24 s → 0,15 s), com saída idêntica, verificada por um teste diferencial com 20 000 eventos aleatórios.
-- [x] Suite de testes: de 5 para **47 testes**:
-  - CLI ponta a ponta;
-  - sondas reais;
-  - capturas reais do Tetragon;
-  - rotação de logs.
+### Prioridade alta
+- [x] Commit do trabalho da primeira revisão (`73a13f5`), com o CI verde no GitHub.
+- [x] Gate de regressão no CI para as políticas hardened e lsm, testes dos scripts e orçamento de desempenho.
+- [x] Versão 0.2.0 e `CHANGELOG.md`.
+- [x] Arranque do lab limpa o log antigo (`scripts/lab.sh`, usado pelos alvos `make lab-up-*`).
 
-### Funcionalidades novas
-- [x] `--fail-on blind-spot,partial,invalid-control`: gate de CI que sai com o código `3`.
-- [x] Espera adaptativa no modo live (`--settle-ms` / `--max-wait-ms`).
-- [x] `--sarif-policy <ficheiro>`.
-- [x] `run --save-capture <ficheiro>`: grava uma captura reproduzível; o `correlate` reproduz o relatório live.
-- [x] Leitura do log que resiste à rotação do Tetragon.
-- [x] `scripts/anonymize_capture.py`, para anonimizar capturas antes de as partilhar.
+### Validação noutros ambientes
+- [x] Kernel sem LTO (Ubuntu 24.04, 6.8, numa VM): mesmas matrizes; os kprobes que ficam mudos no 7.3 disparam aqui.
+- [x] Índices dos tracepoints: `scripts/check_tracepoints.py` verifica e corrige (`make check-tracepoints`).
+- [x] BPF-LSM: funciona. No Tetragon 1.8, um `lsmhooks` **sem seletor** carrega mas não publica eventos. A conclusão anterior de que ficavam mudos estava errada. Há agora um perfil `policies/lsm/`.
+- [x] Tetragon 1.6.0 e 1.7.0: validados no 6.8 (exigem tipos inteiros explícitos nos tracepoints). No 7.3 não arrancam.
+- [x] PID namespaces: testado num contentor; os resultados saíam errados, por isso `run --events` passa a recusar (`--allow-pid-namespace` para forçar).
 
-### Validação real (Tetragon v1.8.0, Linux 7.3 CachyOS, Clang ThinLTO)
-- [x] Política naive: `exec` PARTIAL e os outros 4 pares em BLIND_SPOT.
-- [x] Política hardened: os 5 pares em DETECTED.
-- [x] Políticas corrigidas com base em eventos reais. Os detalhes estão no README, secção *Validated lab results*.
-- [x] Fixtures `testdata/*_policy_tetragon.jsonl` substituídas por capturas reais anonimizadas.
+### Correlação e sondas
+- [x] O par `process` indica se o sensor reflete o novo user namespace.
+- [x] `connect` clássico identificado pelo descritor fixo (700), não por "qualquer connect".
+- [x] `exec` PARTIAL também quando o binário reportado não é o canário em disco.
+- [x] A espera termina mais cedo (evento sentinela), mesmo com o log ruidoso.
+- [x] Menos ruído na política naive (seletores nos tracepoints).
+- [x] Pares novos: `openat2`, `send` (io_uring), `splice`, `fdtheft`, `mmap`, `uffd` (11 no total).
+- [x] Sensores Falco e auditd, com regras naive/hardened validadas ao vivo na VM.
+
+### Ferramentas e segurança
+- [x] API gRPC e *health server* do Tetragon deixam de estar expostos na rede do host.
+- [x] Testes do anonimizador, `make bench` e `demo.svg` com as matrizes reais.
+- [x] `cargo audit` (corrido num contentor): 48 dependências, sem vulnerabilidades.
+- [x] Correlação offline numa só passagem (300 MB: ~0,20 s; o commit anterior fazia ~0,25 s no mesmo log, com menos pares).
 
 ---
 
-## 2. Prioridade alta: fazer a seguir
+## 2. Por fazer
 
-- [ ] **Fazer commit do trabalho.** Nada foi commitado. Há renames já em *staged* (`testdata/` → `testdata/synthetic/`) e ficheiros novos por adicionar. Sugestão de divisão em commits:
-  1. `fix(probes)`: timeouts em `net`, TRACEME negado em `memory`, `EINTR`, flags de ficheiros temporários.
-  2. `perf(sensors)`: parser em streaming, paralelo e tolerante, com teste diferencial.
-  3. `fix(correlator)`: falha de sonda, argumentos de PID, filtros de evidência, `connect` por tracepoint.
-  4. `feat(cli)`: `--fail-on`, espera adaptativa, `--sarif-policy`, `--save-capture`, rotação do log.
-  5. `fix(policies)`: políticas validadas no Tetragon v1.8, compose v1.8 com permissões 0644.
-  6. `test`: capturas reais, anonimizador, testes de CLI e de sondas.
-  7. `docs`: README, arquitetura, threat model e este ficheiro.
-- [ ] **Confirmar que o CI passa no GitHub.** Os testes `tests/probes_live.rs` e `tests/cli_tests.rs` correm as sondas reais no runner `ubuntu-latest`. Foram escritos para tolerar ambientes sem io_uring ou userns, mas é preciso ver o primeiro run verde.
-- [ ] **Acrescentar um gate de regressão no CI** para a política hardened:
-  ```yaml
-  - name: Hardened policy must have no gaps
-    run: cargo run -- correlate --input testdata/hardened_policy_tetragon.jsonl --fail-on blind-spot,partial,invalid-control
-  ```
-- [ ] **Corrigir a inconsistência de versões.** O `Cargo.toml` diz `0.1.0`, mas o README fala em "Supported (`v0.2+`)". Com estas mudanças faz sentido lançar a **0.2.0** com um `CHANGELOG.md`.
-- [ ] **Limpar o log antigo no arranque do lab.** Depois de recriar o contentor, um `tetragon.log` já existente mantém a permissão `600` e o TraceGap não o consegue ler sem `sudo`. Hoje resolve-se à mão com `docker exec tracegap-tetragon chmod 644 /var/run/cilium/tetragon/tetragon.log`. Uma opção é pôr nos alvos `lab-up-*` do `Makefile` um passo que arquive ou apague `tmp/tetragon/*.log` antes de arrancar.
+### Precisa de ti
+- [ ] **Commit e push** das mudanças da 0.2.0 e confirmar o CI verde no GitHub. O workflow tem passos novos que ainda não correram lá.
+- [ ] Decidir se publicas uma *tag*/release `v0.2.0`.
+- [ ] Decidir se reportas ao Tetragon (a) os hooks LSM sem seletor que não publicam eventos e (b) os inteiros a `0` com `type: "int"` em tracepoints no 1.6/1.7. Vale a pena reproduzir com uma política mínima antes.
 
----
+### Sem ambiente disponível
+- [ ] **arm64**: o código compila (`cargo check`), mas políticas e regras não foram validadas ao vivo.
+- [ ] Outras distribuições (por exemplo Debian 12, 6.1).
+- [ ] auditd e Falco no kernel 7.3 (só foram validados na VM 6.8).
 
-## 3. Validação noutros ambientes
-
-As políticas foram validadas **só** num kernel 7.3 x86_64 compilado com Clang ThinLTO.
-
-- [ ] **Kernel sem LTO**, por exemplo Ubuntu 24.04 (6.8) ou Debian 12 (6.1):
-  - confirmar que os tracepoints `syscalls:sys_enter_openat` (índice 6) e `sys_enter_connect` (índice 5) têm a mesma ordem de campos;
-  - verificar se `__x64_sys_openat` e `security_file_open` voltam a disparar. Se sim, documentar que o problema é específico de LTO.
-- [ ] **arm64**: as políticas usam nomes `__x64_sys_*`, que não existem em arm64 (`__arm64_sys_*`). Criar variantes por arquitetura ou usar só tracepoints.
-- [ ] **Índices de tracepoints**: o índice conta os campos `common_*`, e kernels com mais campos comuns (por exemplo `common_preempt_lazy_count`) deslocam os índices. Ideia: um script que gera as políticas a partir de `/sys/kernel/tracing/events/.../format`.
-- [ ] **BPF-LSM**: perceber porque os `lsmhooks` (`file_open`, `ptrace_traceme`) carregam mas ficam com `NPOST=0`. Testar com `bpftrace` (`lsm:file_open`), consultar as issues do Tetragon e, se for bug, reportá-lo upstream. Se funcionar, os hooks LSM são mais robustos do que os kprobes.
-- [ ] **Outras versões do Tetragon** (1.6 e 1.7): confirmar o formato `/dev/fd/N` do `execveat` e a presença de `linux_binprm_arg.path`.
-- [ ] **PID namespaces**: o modo live assume que o TraceGap e o Tetragon veem os mesmos PIDs. Testar com o TraceGap dentro de um contentor e documentar ou suportar o mapeamento de PIDs (Tetragon com `--enable-process-ns` dá os PIDs por namespace).
+### Ideias
+- [ ] Pares `IORING_OP_RECV` e `vmsplice`.
+- [ ] Anonimizador para capturas auditd e Falco (hoje só Tetragon).
+- [ ] Avaliar as regras **por omissão** do Falco e conjuntos de regras auditd conhecidos.
+- [ ] Mapear PIDs entre namespaces em vez de recusar.
+- [ ] Políticas Tetragon sem os filtros de laboratório (nome do binário, ficheiros `.canary`), para uso real.
 
 ---
 
-## 4. Melhorias de correlação e de sondas
-
-- [ ] **O par `process` não mede namespaces.** Hoje mede só a *criação* do processo (fork vs clone3). A sonda moderna usa `CLONE_NEWUSER`, mas nada verifica se o sensor regista o namespace novo. Ideia: comparar os campos `ns` do evento de exec do filho (com `--enable-process-ns`) com os do pai.
-- [ ] **A regra do `connect` clássico é frágil.** Qualquer `sys_enter_connect` do orquestrador conta como evidência clássica. Se o TraceGap passar a fazer outras ligações (telemetria, DNS), isto parte. Ideia: guardar o fd do socket clássico em `ProbeExecution` e comparar com o `int_arg` do tracepoint.
-- [ ] **O PARTIAL do `exec` é heurístico.** Depende de marcadores de caminho (`memfd:`, `(deleted)`, `/dev/fd/`). Seria mais robusto comparar o binário reportado com o caminho real que a sonda usou.
-- [ ] **Terminar a espera mais cedo**: em vez de esperar sempre pelo período de silêncio, parar assim que todas as pernas tiverem evidência (ou ao fim de `--max-wait-ms`). Com a política naive, o log nunca fica em silêncio e a espera chega sempre ao máximo de 10 s.
-- [ ] **Reduzir o ruído da política naive**: o tracepoint `sys_enter_openat` apanha o sistema inteiro e roda o log a cada ~7 s. Testar seletores do Tetragon em tracepoints (por exemplo `matchArgs` com prefixo `/tmp/tg-` ou `matchBinaries`), sem desvirtuar o objetivo "naive".
-- [ ] **Pares novos** (técnicas modernas candidatas):
-  - [ ] `openat2` (`RESOLVE_*`) vs `openat`
-  - [ ] io_uring `SEND`/`RECV` vs `send`/`recv`
-  - [ ] `pidfd_open` + `pidfd_getfd` (roubo de descritores) vs `ptrace`
-  - [ ] `splice`/`vmsplice` vs `read`/`write`
-  - [ ] `mmap(PROT_EXEC)` de um memfd sem `execve` (carregamento reflexivo)
-  - [ ] `userfaultfd`
-- [ ] **Outros sensores**: a trait `TelemetrySensor` já existe; falta implementar Falco (JSON) e auditd. Os testes diferenciais e o formato de captura podem ser reutilizados.
-
----
-
-## 5. Ferramentas, segurança e manutenção
-
-- [ ] **API gRPC do Tetragon no lab**: com `network_mode: host`, a API fica em `localhost:54321` sem TLS. Avaliar desligá-la no `deploy/docker-compose.yml`, se o Tetragon permitir uma `--server-address` vazia, ou documentar o uso só em máquinas de utilizador único.
-- [ ] **Testes para `scripts/anonymize_capture.py`**: hoje só foi validado manualmente. Garantir com testes que nunca escapa nada, incluindo os `exec_id` em base64.
-- [ ] **Benchmarks reproduzíveis**: adicionar um gerador de log grande e um alvo `make bench`, ou `criterion`, para detetar regressões de desempenho. Referência atual: log de 300 MB em ~0,15 s e 84 MB de RAM (antes 1,24 s e 347 MB).
-- [ ] **`cargo audit` local**: corre no CI, mas não está instalado nesta máquina.
-- [ ] **Atualizar o `docs/assets/demo.svg`** com a matriz real (naive vs hardened validados).
-
----
-
-## 6. Como retomar o trabalho (checklist rápida)
+## 3. Como retomar o trabalho
 
 ```bash
-# 1. Verificar que está tudo verde
-make check
-
-# 2. Ligar o Docker (está desativado por omissão nesta máquina; pede sudo,
-#    corre num terminal teu e não dentro do Claude Code)
-sudo systemctl start docker
-
-# 3. Lab live (sem sudo para o TraceGap)
+make check                 # formatação, clippy, testes Rust e dos scripts
+sudo systemctl start docker   # num terminal teu (o Docker está desativado por omissão)
 cargo build --release
-make lab-up-naive        # ou: make lab-up-hardened
-docker exec tracegap-tetragon chmod 644 /var/run/cilium/tetragon/tetragon.log   # se o log já existia
+make lab-up-hardened       # ou lab-up-naive / lab-up-lsm
 ./target/release/tracegap run --events tmp/tetragon/tetragon.log --save-capture tmp/run.capture.jsonl
-
-# 4. Reproduzir uma captura offline
-./target/release/tracegap correlate --input tmp/run.capture.jsonl
-
-# 5. Desligar no fim (a política naive monitoriza todos os openat do sistema)
+make check-tracepoints     # com o lab ligado
 make lab-down
+make bench
 ```
 
-Para transformar uma captura nova em fixture, usa `scripts/anonymize_capture.py` com `--forbid` para o hostname e a home. Instruções completas no README.
+Para auditd e Falco, vê a secção *Live: auditd and Falco* do README. Usa uma máquina de testes: as regras auditd substituem as que estiverem carregadas.

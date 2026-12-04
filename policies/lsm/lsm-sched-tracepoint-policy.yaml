@@ -1,0 +1,15 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-lsm-sched-tracepoint
+  annotations:
+    tracegap.io/profile: "lsm"
+    description: "Every process creation path (fork, vfork, clone, clone3)."
+spec:
+  # Integer arguments declare their width explicitly: with `int`, Tetragon 1.6/1.7 report 0.
+  tracepoints:
+    - subsystem: "sched"
+      event: "sched_process_fork"
+      args:
+        - index: 7 # child_pid
+          type: "uint32"

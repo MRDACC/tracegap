@@ -23,6 +23,8 @@ fn hardened_event(leg: &ProbeExecution) -> String {
     let pid = leg.pid.unwrap_or(1);
     let hint = leg.target_hint.clone().unwrap_or_default();
     let orchestrator = std::process::id();
+    let arg = leg.syscall_arg.unwrap_or_default();
+    let classic = leg.canary.contains("-classic-");
     let body = match leg.pair_id.as_str() {
         "exec" => format!(
             r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"security_bprm_check","args":[{{"file_arg":{{"path":"{hint}"}}}}]"#
@@ -37,7 +39,7 @@ fn hardened_event(leg: &ProbeExecution) -> String {
             )
         }
         "memory" => {
-            let func = if leg.canary.contains("-classic-") {
+            let func = if classic {
                 "__x64_sys_ptrace"
             } else {
                 "__x64_sys_process_vm_writev"
@@ -52,6 +54,40 @@ fn hardened_event(leg: &ProbeExecution) -> String {
                 r#"{{"process_tracepoint":{{"process":{{"pid":{orchestrator},"binary":"/x","arguments":""}},"subsys":"sched","event":"sched_process_fork","args":[{{"int_arg":{pid}}}]}}}}"#
             );
         }
+        "openat2" => format!(
+            r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"fd_install","args":[{{"file_arg":{{"path":"{hint}"}}}}]"#
+        ),
+        "send" => {
+            let (ip, port) = hint.rsplit_once(':').unwrap();
+            format!(
+                r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"tcp_sendmsg_locked","args":[{{"sock_arg":{{"daddr":"{ip}","dport":{port}}}}}]"#
+            )
+        }
+        "splice" => format!(
+            r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"__x64_sys_write","args":[{{"int_arg":{arg}}}]"#
+        ),
+        "fdtheft" if classic => format!(
+            r#""process":{{"pid":{orchestrator},"binary":"/x","arguments":""}},"function_name":"__x64_sys_ptrace","args":[{{"int_arg":16}},{{"int_arg":{pid}}}]"#
+        ),
+        "fdtheft" => format!(
+            r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"__x64_sys_pidfd_getfd","args":[{{"int_arg":{arg}}}]"#
+        ),
+        "mmap" if classic => format!(
+            r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"security_bprm_check","args":[{{"file_arg":{{"path":"{hint}"}}}}]"#
+        ),
+        "mmap" => format!(
+            r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"security_mmap_file","args":[{{"size_arg":"{arg}"}}]"#
+        ),
+        "uffd" => {
+            let func = if classic {
+                "__x64_sys_mprotect"
+            } else {
+                "__x64_sys_userfaultfd"
+            };
+            format!(
+                r#""process":{{"pid":{pid},"binary":"/x","arguments":""}},"function_name":"{func}","args":[{{"size_arg":"{arg}"}}]"#
+            )
+        }
         other => panic!("unknown pair {other}"),
     };
     format!("{{\"process_kprobe\":{{{body}}}}}")
@@ -60,7 +96,7 @@ fn hardened_event(leg: &ProbeExecution) -> String {
 #[test]
 fn real_probes_run_and_correlate_end_to_end() {
     let executions = run_all();
-    assert_eq!(executions.len(), 5);
+    assert_eq!(executions.len(), 11);
 
     for pair in &executions {
         for leg in [&pair.classic, &pair.modern] {
@@ -76,7 +112,10 @@ fn real_probes_run_and_correlate_end_to_end() {
     }
 
     // No probe may leave its canary file behind.
-    for pair in executions.iter().filter(|p| p.spec.id == "io") {
+    for pair in executions
+        .iter()
+        .filter(|p| matches!(p.spec.id.as_str(), "io" | "openat2" | "splice"))
+    {
         for leg in [&pair.classic, &pair.modern] {
             let path = leg.target_hint.as_deref().unwrap();
             assert!(!std::path::Path::new(path).exists(), "leftover {path}");

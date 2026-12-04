@@ -1,0 +1,15 @@
+## TraceGap naive profile for auditd: classic syscalls only.
+## Load with: sudo auditctl -R policies/auditd/naive.rules   (clears existing rules)
+-D
+-b 16384
+-a always,exit -F arch=b64 -S execve -k tracegap
+-a always,exit -F arch=b64 -S openat -k tracegap
+-a always,exit -F arch=b64 -S connect -k tracegap
+-a always,exit -F arch=b64 -S ptrace -k tracegap
+-a always,exit -F arch=b64 -S clone -k tracegap
+## TraceGap's fixed descriptors and mapping length keep these rules quiet (src/probes/sys.rs).
+-a always,exit -F arch=b64 -S sendto -F a0=720 -k tracegap
+-a always,exit -F arch=b64 -S sendto -F a0=721 -k tracegap
+-a always,exit -F arch=b64 -S write -F a0=730 -k tracegap
+-a always,exit -F arch=b64 -S write -F a0=731 -k tracegap
+-a always,exit -F arch=b64 -S mprotect -F a1=45056 -k tracegap

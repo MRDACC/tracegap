@@ -7,7 +7,8 @@ Contributions, bug reports, new kernel probe pairs, and Cilium Tetragon `Tracing
 1. **Keep Probes Benign & Deterministic:** Every new probe pair must be safe to run in an open-source lab, carry a unique per-run canary, and include both a classic control and a modern variant.
 2. **Isolate `unsafe` Rust Carefully:** Keep `unsafe` blocks minimal, well-commented, and confined to the `src/probes/` module. Always check return values and `errno` on raw syscalls.
 3. **Include Offline Fixtures:** Changes to the Tetragon parser or correlator must include anonymized JSONL fixtures in `testdata/` so `cargo test` passes in CI without root or `CAP_BPF`.
-4. **Formatting & Linting:** Run `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test` before opening a Pull Request.
+4. **Formatting & Linting:** Run `make check` (format, clippy, Rust and script tests) before opening a Pull Request.
+5. **Claim Only What Ran:** Policy or rule changes need a live run on a real sensor; commit the capture as a fixture.
 
 ## License Agreement
 
