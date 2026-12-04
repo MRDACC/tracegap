@@ -1,0 +1,237 @@
+// TraceGap — Differential blind-spot profiler for Linux eBPF telemetry.
+// Copyright (C) 2026 David Cordeiro
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::{ProbeCategory, ProbeSpec};
+#[cfg(target_os = "linux")]
+use super::{ProbeExecution, ProbeRole};
+
+pub const SPEC: ProbeSpec = ProbeSpec {
+    id: "net",
+    number: 3,
+    category: ProbeCategory::Network,
+    classic_label: "socket + connect",
+    modern_label: "io_uring (IORING_OP_CONNECT)",
+    visibility_risk: "Outbound TCP connection outside __x64_sys_connect",
+};
+
+#[cfg(target_os = "linux")]
+pub fn run_pair(classic_canary: &str, modern_canary: &str) -> (ProbeExecution, ProbeExecution) {
+    let classic = run_classic_connect(classic_canary);
+    let modern = run_modern_io_uring_connect(modern_canary);
+    (classic, modern)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_loopback_listener() -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to bind ephemeral loopback listener: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query listener address: {e}"))?;
+    Ok((listener, addr))
+}
+
+#[cfg(target_os = "linux")]
+fn to_sockaddr_in(addr: std::net::SocketAddr) -> Result<libc::sockaddr_in, String> {
+    match addr {
+        std::net::SocketAddr::V4(v4) => Ok(libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: v4.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.ip().octets()),
+            },
+            sin_zero: [0; 8],
+        }),
+        std::net::SocketAddr::V6(_) => Err("expected IPv4 loopback address".to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_classic_connect(canary: &str) -> ProbeExecution {
+    let (listener, addr) = match bind_loopback_listener() {
+        Ok(pair) => pair,
+        Err(err) => {
+            return ProbeExecution {
+                pair_id: SPEC.id.to_string(),
+                role: ProbeRole::ClassicControl,
+                canary: canary.to_string(),
+                pid: Some(std::process::id()),
+                target_hint: None,
+                succeeded: false,
+                notes: Some(err),
+            };
+        }
+    };
+
+    let accept_handle = std::thread::spawn(move || listener.accept().is_ok());
+
+    // SAFETY: Valid AF_INET/SOCK_STREAM socket arguments.
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if sock < 0 {
+        let _ = accept_handle.join();
+        return ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ClassicControl,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: false,
+            notes: Some(format!(
+                "socket() failed: {}",
+                std::io::Error::last_os_error()
+            )),
+        };
+    }
+
+    let sa = to_sockaddr_in(addr).expect("IPv4 loopback");
+    // SAFETY: `sock` is a valid socket fd and `sa` points to a properly sized `sockaddr_in`.
+    let rc = unsafe {
+        libc::connect(
+            sock,
+            (&raw const sa).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    let connect_err = if rc < 0 {
+        Some(std::io::Error::last_os_error().to_string())
+    } else {
+        let payload = canary.as_bytes();
+        // SAFETY: `sock` is connected and `payload` is valid for `payload.len()` bytes.
+        let _ = unsafe { libc::send(sock, payload.as_ptr().cast(), payload.len(), 0) };
+        None
+    };
+
+    // SAFETY: `sock` is an open socket fd owned by this function.
+    unsafe { libc::close(sock) };
+    let accepted = accept_handle.join().unwrap_or(false);
+
+    ProbeExecution {
+        pair_id: SPEC.id.to_string(),
+        role: ProbeRole::ClassicControl,
+        canary: canary.to_string(),
+        pid: Some(std::process::id()),
+        target_hint: Some(addr.to_string()),
+        succeeded: connect_err.is_none() && accepted,
+        notes: connect_err,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
+    use io_uring::{IoUring, opcode, types};
+
+    let (listener, addr) = match bind_loopback_listener() {
+        Ok(pair) => pair,
+        Err(err) => {
+            return ProbeExecution {
+                pair_id: SPEC.id.to_string(),
+                role: ProbeRole::ModernVariant,
+                canary: canary.to_string(),
+                pid: Some(std::process::id()),
+                target_hint: None,
+                succeeded: false,
+                notes: Some(err),
+            };
+        }
+    };
+
+    let accept_handle = std::thread::spawn(move || listener.accept().is_ok());
+
+    let mut ring = match IoUring::new(4) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = accept_handle.join();
+            return ProbeExecution {
+                pair_id: SPEC.id.to_string(),
+                role: ProbeRole::ModernVariant,
+                canary: canary.to_string(),
+                pid: Some(std::process::id()),
+                target_hint: Some(addr.to_string()),
+                succeeded: false,
+                notes: Some(format!("io_uring_setup failed: {err}")),
+            };
+        }
+    };
+
+    // SAFETY: Valid AF_INET/SOCK_STREAM socket arguments.
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if sock < 0 {
+        let _ = accept_handle.join();
+        return ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ModernVariant,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: false,
+            notes: Some(format!(
+                "socket() failed: {}",
+                std::io::Error::last_os_error()
+            )),
+        };
+    }
+
+    let sa = to_sockaddr_in(addr).expect("IPv4 loopback");
+    let connect_e = opcode::Connect::new(
+        types::Fd(sock),
+        (&raw const sa).cast::<libc::sockaddr>(),
+        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+    )
+    .build()
+    .user_data(1);
+
+    // SAFETY: `sa` remains alive on stack until `submit_and_wait` completes.
+    unsafe {
+        let _ = ring.submission().push(&connect_e);
+    }
+
+    let submit_res = ring.submit_and_wait(1);
+    let cqe_res = ring.completion().next().map(|c| c.result());
+
+    // SAFETY: `sock` is an open socket fd owned by this function.
+    unsafe { libc::close(sock) };
+    let accepted = accept_handle.join().unwrap_or(false);
+
+    match (submit_res, cqe_res) {
+        (Ok(_), Some(res)) if res == 0 && accepted => ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ModernVariant,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: true,
+            notes: None,
+        },
+        (Ok(_), Some(res)) => ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ModernVariant,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: false,
+            notes: Some(format!(
+                "IORING_OP_CONNECT failed: {}",
+                std::io::Error::from_raw_os_error(-res)
+            )),
+        },
+        (Err(err), _) => ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ModernVariant,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: false,
+            notes: Some(format!("io_uring submit failed: {err}")),
+        },
+        (_, None) => ProbeExecution {
+            pair_id: SPEC.id.to_string(),
+            role: ProbeRole::ModernVariant,
+            canary: canary.to_string(),
+            pid: Some(std::process::id()),
+            target_hint: Some(addr.to_string()),
+            succeeded: false,
+            notes: Some("missing completion queue entry for CONNECT".to_string()),
+        },
+    }
+}
