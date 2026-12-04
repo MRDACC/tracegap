@@ -4,37 +4,38 @@ metadata:
   name: tracegap-hardened-kernel-lsm
   annotations:
     tracegap.io/profile: "hardened"
-    description: "Hardened policy hooking kernel/VFS/LSM primitives and tracepoints independent of syscall entry."
+    description: "Hardened policy hooking kernel primitives shared by the classic and modern paths."
 spec:
+  # Hook choice was validated on a live Tetragon v1.8.0 / Linux 7.3 (Clang ThinLTO) host.
+  # security_file_open, do_dentry_open and security_file_post_open are inlined there and never fire;
+  # BPF-LSM hooks (lsmhooks: file_open) loaded but emitted no events.
   kprobes:
+    # Execution: both execve(disk ELF) and execveat(memfd) go through the bprm LSM check.
     - call: "security_bprm_check"
       syscall: false
       args:
         - index: 0
           type: "linux_binprm"
-    - call: "security_file_open"
+    # File I/O: openat(2) and IORING_OP_OPENAT both install the new descriptor with fd_install,
+    # whose `struct file` already carries the resolved path.
+    - call: "fd_install"
       syscall: false
       args:
-        - index: 0
+        - index: 1
           type: "file"
-    - call: "tcp_v4_connect"
+    # Network: tcp_connect sees the final 4-tuple for connect(2) and IORING_OP_CONNECT alike
+    # (tcp_v4_connect is hooked before the destination is set and reports 0.0.0.0:0).
+    - call: "tcp_connect"
       syscall: false
       args:
         - index: 0
           type: "sock"
-    - call: "security_ptrace_access_check"
+    # Memory: the classic leg's PTRACE_TRACEME (emitted by the traced child) ...
+    - call: "security_ptrace_traceme"
       syscall: false
-      args:
-        - index: 0
-          type: "nop"
+    # ... and the modern cross-process write, carrying the target PID.
     - call: "__x64_sys_process_vm_writev"
       syscall: true
       args:
         - index: 0
           type: "int"
-  tracepoints:
-    - subsystem: "sched"
-      event: "sched_process_fork"
-      args:
-        - index: 0
-          type: "string"

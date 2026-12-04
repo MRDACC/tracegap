@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::correlator::{CorrelationReport, VisibilityState};
+use crate::probes::ProbeCategory;
 use serde::Serialize;
+
+/// Default repository-relative policy file a gap is reported against (must exist so code scanning
+/// can link it). Override with [`render_with_policy`] when evaluating another policy.
+pub const DEFAULT_POLICY_URI: &str = "policies/naive/syscall-naive-policy.yaml";
 
 const SARIF_SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
 
@@ -96,6 +101,11 @@ struct SarifProperties {
 
 /// Exports the correlation report as SARIF v2.1.0 for GitHub Code Scanning / Security tab.
 pub fn render(report: &CorrelationReport) -> Result<String, String> {
+    render_with_policy(report, DEFAULT_POLICY_URI)
+}
+
+/// Exports SARIF with every result located at `policy_uri` (the policy that should close the gap).
+pub fn render_with_policy(report: &CorrelationReport, policy_uri: &str) -> Result<String, String> {
     let mut rules = Vec::with_capacity(report.findings.len());
     let mut results = Vec::new();
 
@@ -107,7 +117,7 @@ pub fn render(report: &CorrelationReport) -> Result<String, String> {
         );
         rules.push(SarifRule {
             id: rule_id.clone(),
-            name: format!("{}VisibilityGap", finding.spec.category),
+            name: format!("{}VisibilityGap", rule_name_prefix(finding.spec.category)),
             short_description: SarifMessage {
                 text: format!(
                     "{}: {} vs {}",
@@ -143,7 +153,7 @@ pub fn render(report: &CorrelationReport) -> Result<String, String> {
             locations: vec![SarifLocation {
                 physical_location: SarifPhysicalLocation {
                     artifact_location: SarifArtifactLocation {
-                        uri: format!("policies/naive/{}-policy.yaml", finding.spec.id),
+                        uri: policy_uri.to_string(),
                     },
                 },
             }],
@@ -167,7 +177,7 @@ pub fn render(report: &CorrelationReport) -> Result<String, String> {
                 driver: SarifDriver {
                     name: "TraceGap",
                     version: env!("CARGO_PKG_VERSION"),
-                    information_uri: "https://www.gnu.org/licenses/gpl-3.0",
+                    information_uri: env!("CARGO_PKG_REPOSITORY"),
                     rules,
                 },
             },
@@ -178,4 +188,15 @@ pub fn render(report: &CorrelationReport) -> Result<String, String> {
     serde_json::to_string_pretty(&sarif)
         .map(|s| format!("{s}\n"))
         .map_err(|e| format!("failed to serialize SARIF report: {e}"))
+}
+
+/// SARIF rule names should be identifier-like (no spaces or slashes, unlike "File I/O").
+fn rule_name_prefix(category: ProbeCategory) -> &'static str {
+    match category {
+        ProbeCategory::Execution => "Execution",
+        ProbeCategory::FileIo => "FileIo",
+        ProbeCategory::Network => "Network",
+        ProbeCategory::Memory => "Memory",
+        ProbeCategory::Process => "Process",
+    }
 }

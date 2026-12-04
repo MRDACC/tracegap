@@ -2,6 +2,7 @@
 // Copyright (C) 2026 David Cordeiro
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod capture;
 pub mod correlator;
 pub mod probes;
 pub mod reports;

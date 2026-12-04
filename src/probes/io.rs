@@ -15,6 +15,13 @@ pub const SPEC: ProbeSpec = ProbeSpec {
     visibility_risk: "Async ring-buffer I/O outside syscall entry hooks",
 };
 
+/// `O_EXCL | O_NOFOLLOW`: never follow or truncate a pre-existing file/symlink planted in the shared
+/// temp directory (the probe may run as root). The canary name is unique per run, so a clash means
+/// something else owns the path and the probe must fail rather than touch it.
+#[cfg(target_os = "linux")]
+const CANARY_OPEN_FLAGS: libc::c_int =
+    libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_RDWR | libc::O_CLOEXEC;
+
 #[cfg(target_os = "linux")]
 pub fn run_pair(classic_canary: &str, modern_canary: &str) -> (ProbeExecution, ProbeExecution) {
     let classic = run_classic_openat(classic_canary);
@@ -41,14 +48,7 @@ fn run_classic_openat(canary: &str) -> ProbeExecution {
     };
 
     // SAFETY: `c_path` is a valid NUL-terminated string and mode 0o600 is valid for O_CREAT.
-    let fd = unsafe {
-        libc::openat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
-            0o600,
-        )
-    };
+    let fd = unsafe { libc::openat(libc::AT_FDCWD, c_path.as_ptr(), CANARY_OPEN_FLAGS, 0o600) };
     if fd < 0 {
         return ProbeExecution {
             pair_id: SPEC.id.to_string(),
@@ -136,7 +136,7 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
     };
 
     let open_e = opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), c_path.as_ptr())
-        .flags(libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC)
+        .flags(CANARY_OPEN_FLAGS)
         .mode(0o600)
         .build()
         .user_data(1);
@@ -157,7 +157,6 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
     }
 
     if let Err(err) = ring.submit_and_wait(1) {
-        let _ = std::fs::remove_file(&path);
         return ProbeExecution {
             pair_id: SPEC.id.to_string(),
             role: ProbeRole::ModernVariant,
@@ -172,7 +171,6 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
     let fd = match ring.completion().next() {
         Some(cqe) if cqe.result() >= 0 => cqe.result(),
         Some(cqe) => {
-            let _ = std::fs::remove_file(&path);
             return ProbeExecution {
                 pair_id: SPEC.id.to_string(),
                 role: ProbeRole::ModernVariant,
@@ -187,7 +185,6 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
             };
         }
         None => {
-            let _ = std::fs::remove_file(&path);
             return ProbeExecution {
                 pair_id: SPEC.id.to_string(),
                 role: ProbeRole::ModernVariant,
@@ -207,10 +204,9 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
         .user_data(2);
 
     // SAFETY: `payload` outlives the submitted SQE until `submit_and_wait` returns.
-    unsafe {
-        let _ = ring.submission().push(&write_e);
-    }
-    let write_ok = ring.submit_and_wait(1).is_ok()
+    let write_pushed = unsafe { ring.submission().push(&write_e).is_ok() };
+    let write_ok = write_pushed
+        && ring.submit_and_wait(1).is_ok()
         && ring
             .completion()
             .next()
@@ -223,10 +219,9 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
         .user_data(3);
 
     // SAFETY: `read_buf` remains exclusively borrowed and pinned until `submit_and_wait` returns.
-    unsafe {
-        let _ = ring.submission().push(&read_e);
-    }
-    let read_ok = ring.submit_and_wait(1).is_ok()
+    let read_pushed = unsafe { ring.submission().push(&read_e).is_ok() };
+    let read_ok = read_pushed
+        && ring.submit_and_wait(1).is_ok()
         && ring
             .completion()
             .next()
@@ -235,11 +230,15 @@ fn run_modern_io_uring(canary: &str) -> ProbeExecution {
 
     let close_e = opcode::Close::new(types::Fd(fd)).build().user_data(4);
     // SAFETY: `fd` is a valid descriptor opened in this function and is closed once here.
-    unsafe {
-        let _ = ring.submission().push(&close_e);
+    let close_pushed = unsafe { ring.submission().push(&close_e).is_ok() };
+    let closed =
+        close_pushed && ring.submit_and_wait(1).is_ok() && ring.completion().next().is_some();
+    if !closed {
+        // The close request never reached the kernel: fall back to a plain close so the fd never leaks.
+        // (A completed request, even with an error result, has already released the descriptor.)
+        // SAFETY: `fd` is still open because no io_uring close was executed for it.
+        unsafe { libc::close(fd) };
     }
-    let _ = ring.submit_and_wait(1);
-    let _ = ring.completion().next();
     let _ = std::fs::remove_file(&path);
 
     let ok = write_ok && read_ok;

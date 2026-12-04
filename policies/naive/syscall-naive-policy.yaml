@@ -6,22 +6,15 @@ metadata:
     tracegap.io/profile: "naive"
     description: "Naive policy hooking only classic syscall entry points (exposes modern kernel blind spots)."
 spec:
+  # Note: __x64_sys_openat and __x64_sys_connect are deliberately absent. On kernels whose syscall
+  # dispatcher (x64_sys_call) inlines the wrappers — e.g. Clang ThinLTO builds — kprobes on them never
+  # fire. Those two baselines use the stable syscall tracepoints in syscall-naive-tracepoints.yaml.
   kprobes:
     - call: "__x64_sys_execve"
       syscall: true
       args:
         - index: 0
           type: "string"
-    - call: "__x64_sys_openat"
-      syscall: true
-      args:
-        - index: 1
-          type: "string"
-    - call: "__x64_sys_connect"
-      syscall: true
-      args:
-        - index: 0
-          type: "int"
     - call: "__x64_sys_ptrace"
       syscall: true
       args:
@@ -31,6 +24,11 @@ spec:
           type: "int"
     - call: "__x64_sys_clone"
       syscall: true
+      # The return value is the child PID, which lets TraceGap attribute the fork to a probe leg.
+      return: true
       args:
         - index: 0
           type: "uint64"
+      returnArg:
+        index: 0
+        type: "int"

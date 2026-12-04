@@ -9,7 +9,9 @@ TraceGap measures **sensor visibility**, not exploitation. It validates whether 
   - File I/O probes create and immediately remove temporary `.canary` files under `/tmp`.
   - Network probes connect exclusively to an ephemeral `127.0.0.1:0` loopback listener owned by the current process.
   - Memory probes operate only on direct child processes spawned via `fork()` by the same TraceGap invocation.
-- **Sanitized Fixtures:** All logs in `testdata/` use synthetic PIDs, `127.0.0.1` addresses, and `/usr/local/bin/tracegap-canary` paths so no personal host metadata enters Git history.
+- **Captures contain host metadata:** `run --save-capture` drops unrelated processes' events, but the raw events of the run's own process tree still include the hostname (also base64-encoded in exec IDs), working directory and the launching shell's arguments. `scripts/anonymize_capture.py` scrubs these and refuses to write output that still contains any `--forbid` token.
+- **Lab sensor API:** the compose lab runs Tetragon with host networking; its gRPC API listens on `localhost:54321` without TLS (Tetragon's default). Stop the lab (`make lab-down`) when not in use on multi-user hosts.
+- **Sanitized Fixtures:** The real captures in `testdata/` were passed through `scripts/anonymize_capture.py` (host paths rewritten to `/opt/tracegap` and `/home/user`, hostname to `lab-node`, foreign process arguments blanked, `127.0.0.1`-only network endpoints); the hand-written logs in `testdata/synthetic/` use synthetic PIDs and `/usr/local/bin/tracegap-canary` paths. No personal host metadata enters Git history.
 
 ## Out of Scope / Non-Goals
 - Bypassing security controls on unauthorized systems.

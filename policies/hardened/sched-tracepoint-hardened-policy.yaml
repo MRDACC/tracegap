@@ -1,0 +1,16 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracegap-hardened-sched-tracepoints
+  annotations:
+    tracegap.io/profile: "hardened"
+    description: "Hardened policy: scheduler tracepoint observing every process creation path (fork, vfork, clone, clone3)."
+spec:
+  # Index counts every field of events/sched/sched_process_fork/format, including the common_*
+  # header: 4 = parent_comm, 5 = parent_pid, 6 = child_comm, 7 = child_pid.
+  tracepoints:
+    - subsystem: "sched"
+      event: "sched_process_fork"
+      args:
+        - index: 7 # child_pid
+          type: "int"

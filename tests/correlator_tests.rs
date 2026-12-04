@@ -3,19 +3,78 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::Path;
+use tracegap::capture;
 use tracegap::correlator::{self, VisibilityState};
 use tracegap::probes::{self, PairExecution, ProbeExecution, ProbeRole, ProbeSpecSnapshot};
 use tracegap::reports::{self, OutputFormat};
 use tracegap::sensors::TelemetrySensor;
 use tracegap::sensors::tetragon::TetragonSensor;
 
+fn correlate_file(path: &str) -> correlator::CorrelationReport {
+    capture::correlate_path(&TetragonSensor, Path::new(path)).expect("correlate fixture")
+}
+
+#[test]
+fn real_captures_attribute_each_leg_to_the_expected_hook() {
+    let hooks = |path: &str| -> Vec<(String, Vec<String>, Vec<String>)> {
+        correlate_file(path)
+            .findings
+            .into_iter()
+            .map(|f| (f.spec.id, f.classic_hooks, f.modern_hooks))
+            .collect()
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        hooks("testdata/naive_policy_tetragon.jsonl"),
+        vec![
+            (
+                "exec".into(),
+                s(&["__x64_sys_execve", "process_exec"]),
+                s(&["process_exec"])
+            ),
+            ("io".into(), s(&["syscalls:sys_enter_openat"]), s(&[])),
+            ("net".into(), s(&["syscalls:sys_enter_connect"]), s(&[])),
+            ("memory".into(), s(&["__x64_sys_ptrace"]), s(&[])),
+            ("process".into(), s(&["__x64_sys_clone"]), s(&[])),
+        ]
+    );
+    assert_eq!(
+        hooks("testdata/hardened_policy_tetragon.jsonl"),
+        vec![
+            (
+                "exec".into(),
+                s(&["security_bprm_check", "process_exec"]),
+                s(&["security_bprm_check", "process_exec"])
+            ),
+            ("io".into(), s(&["fd_install"]), s(&["fd_install"])),
+            ("net".into(), s(&["tcp_connect"]), s(&["tcp_connect"])),
+            (
+                "memory".into(),
+                s(&["security_ptrace_traceme"]),
+                s(&["__x64_sys_process_vm_writev"])
+            ),
+            (
+                "process".into(),
+                s(&["sched:sched_process_fork"]),
+                s(&["sched:sched_process_fork"])
+            ),
+        ]
+    );
+}
+
+#[test]
+fn synthetic_canary_fixtures_still_work_in_legacy_offline_mode() {
+    // Hand-written logs without a capture header use canary-token correlation.
+    let naive = correlate_file("testdata/synthetic/naive_policy_canaries.jsonl");
+    assert_eq!((naive.summary.partial, naive.summary.blind_spot), (1, 4));
+    let hardened = correlate_file("testdata/synthetic/hardened_policy_canaries.jsonl");
+    assert_eq!(hardened.summary.detected, 5);
+}
+
 #[test]
 fn offline_naive_policy_exposes_partial_and_blind_spots() {
-    let sensor = TetragonSensor;
-    let events = sensor
-        .read_jsonl_file(Path::new("testdata/naive_policy_tetragon.jsonl"))
-        .expect("read naive fixture");
-    let report = correlator::correlate_offline(sensor.name(), &events);
+    // Real capture: Tetragon v1.8.0, Linux 7.3, policies/naive.
+    let report = correlate_file("testdata/naive_policy_tetragon.jsonl");
 
     assert_eq!(report.findings.len(), 5);
     assert_eq!(report.findings[0].spec.id, "exec");
@@ -37,11 +96,8 @@ fn offline_naive_policy_exposes_partial_and_blind_spots() {
 
 #[test]
 fn offline_hardened_policy_detects_all_five_pairs() {
-    let sensor = TetragonSensor;
-    let events = sensor
-        .read_jsonl_file(Path::new("testdata/hardened_policy_tetragon.jsonl"))
-        .expect("read hardened fixture");
-    let report = correlator::correlate_offline(sensor.name(), &events);
+    // Real capture: Tetragon v1.8.0, Linux 7.3, policies/hardened.
+    let report = correlate_file("testdata/hardened_policy_tetragon.jsonl");
 
     assert_eq!(report.findings.len(), 5);
     for finding in &report.findings {
@@ -73,11 +129,7 @@ fn missing_classic_control_is_flagged_invalid_control() {
 
 #[test]
 fn sarif_export_contains_valid_schema_and_results() {
-    let sensor = TetragonSensor;
-    let events = sensor
-        .read_jsonl_file(Path::new("testdata/naive_policy_tetragon.jsonl"))
-        .expect("read naive fixture");
-    let report = correlator::correlate_offline(sensor.name(), &events);
+    let report = correlate_file("testdata/naive_policy_tetragon.jsonl");
 
     let sarif_str = reports::render(&report, OutputFormat::Sarif).expect("render sarif");
     let sarif: serde_json::Value = serde_json::from_str(&sarif_str).expect("valid sarif json");
@@ -133,4 +185,376 @@ fn execution_correlation_matches_target_hint_without_cli_canary() {
     assert_eq!(report.findings[0].status, VisibilityState::BlindSpot);
     assert_eq!(report.findings[0].classic_events, 1);
     assert_eq!(report.findings[0].modern_events, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live-mode correlation edge cases
+// ---------------------------------------------------------------------------------------------
+
+fn spec(id: &str) -> ProbeSpecSnapshot {
+    let spec = probes::catalog()
+        .into_iter()
+        .find(|s| s.id == id)
+        .expect("known spec");
+    ProbeSpecSnapshot::from(&spec)
+}
+
+fn leg(pair: &str, role: ProbeRole, pid: Option<u32>, hint: Option<&str>) -> ProbeExecution {
+    let tag = match role {
+        ProbeRole::ClassicControl => "classic",
+        ProbeRole::ModernVariant => "modern",
+    };
+    ProbeExecution {
+        pair_id: pair.to_string(),
+        role,
+        canary: format!("tg-{pair}-{tag}-abcdef123456"),
+        pid,
+        target_hint: hint.map(str::to_string),
+        succeeded: true,
+        notes: None,
+    }
+}
+
+fn pair(id: &str, classic: ProbeExecution, modern: ProbeExecution) -> PairExecution {
+    PairExecution {
+        spec: spec(id),
+        run_id: "abcdef123456".to_string(),
+        classic,
+        modern,
+    }
+}
+
+fn parse(jsonl: &str) -> Vec<tracegap::sensors::TelemetryEvent> {
+    TetragonSensor.parse_jsonl_str(jsonl).expect("parse jsonl")
+}
+
+const IO_CLASSIC_EVENT: &str = r#"{"process_kprobe":{"process":{"pid":500,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_openat","args":[{"string_arg":"/tmp/tg-io-classic-abcdef123456.canary"}]}}"#;
+
+#[test]
+fn modern_probe_that_failed_to_run_is_not_reported_as_blind_spot() {
+    let mut modern = leg(
+        "io",
+        ProbeRole::ModernVariant,
+        Some(500),
+        Some("/tmp/tg-io-modern-abcdef123456.canary"),
+    );
+    modern.succeeded = false;
+    modern.notes = Some("io_uring_setup failed: Operation not permitted".to_string());
+    let classic = leg(
+        "io",
+        ProbeRole::ClassicControl,
+        Some(500),
+        Some("/tmp/tg-io-classic-abcdef123456.canary"),
+    );
+
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("io", classic, modern)],
+        &parse(IO_CLASSIC_EVENT),
+    );
+    let finding = &report.findings[0];
+    assert_eq!(finding.classic_events, 1);
+    assert_eq!(finding.status, VisibilityState::InvalidControl);
+    assert!(
+        finding.rationale.contains("io_uring_setup failed"),
+        "{}",
+        finding.rationale
+    );
+    assert_eq!(report.summary.blind_spot, 0);
+}
+
+#[test]
+fn modern_probe_that_ran_without_telemetry_is_a_blind_spot() {
+    let classic = leg(
+        "io",
+        ProbeRole::ClassicControl,
+        Some(500),
+        Some("/tmp/tg-io-classic-abcdef123456.canary"),
+    );
+    let modern = leg(
+        "io",
+        ProbeRole::ModernVariant,
+        Some(500),
+        Some("/tmp/tg-io-modern-abcdef123456.canary"),
+    );
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("io", classic, modern)],
+        &parse(IO_CLASSIC_EVENT),
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::BlindSpot);
+}
+
+#[test]
+fn classic_probe_failure_is_explained_in_invalid_control_rationale() {
+    let mut classic = leg("exec", ProbeRole::ClassicControl, None, None);
+    classic.succeeded = false;
+    classic.notes = Some("could not locate tracegap-canary binary".to_string());
+    let modern = leg("exec", ProbeRole::ModernVariant, Some(42), None);
+    let report =
+        correlator::correlate_executions("tetragon", &[pair("exec", classic, modern)], &[]);
+    let finding = &report.findings[0];
+    assert_eq!(finding.status, VisibilityState::InvalidControl);
+    assert!(
+        finding.rationale.contains("could not locate"),
+        "{}",
+        finding.rationale
+    );
+}
+
+#[test]
+fn memory_modern_leg_matches_orchestrator_event_carrying_child_pid() {
+    // Live shape from the hardened policy: the orchestrator (pid 100) calls
+    // process_vm_writev(child_pid=201, ...); the classic child (pid 200) calls ptrace(TRACEME).
+    let jsonl = concat!(
+        r#"{"process_kprobe":{"process":{"pid":200,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_ptrace","args":[{"int_arg":0},{"int_arg":0}]}}"#,
+        "\n",
+        r#"{"process_kprobe":{"process":{"pid":100,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_process_vm_writev","args":[{"int_arg":201}]}}"#,
+    );
+    let classic = leg(
+        "memory",
+        ProbeRole::ClassicControl,
+        Some(200),
+        Some("pid:200"),
+    );
+    let modern = leg(
+        "memory",
+        ProbeRole::ModernVariant,
+        Some(201),
+        Some("pid:201"),
+    );
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("memory", classic.clone(), modern.clone())],
+        &parse(jsonl),
+    );
+    let finding = &report.findings[0];
+    assert_eq!(finding.status, VisibilityState::Detected);
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 1));
+    assert_eq!(finding.modern_hooks, vec!["__x64_sys_process_vm_writev"]);
+
+    // Same hook aimed at an unrelated PID must not count.
+    let unrelated = jsonl.replace("\"int_arg\":201", "\"int_arg\":999");
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("memory", classic, modern)],
+        &parse(&unrelated),
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::BlindSpot);
+}
+
+#[test]
+fn legs_sharing_a_binary_hint_do_not_cross_match_other_pids() {
+    // Both exec legs run the same canary binary. The classic child's execve (pid 300) must not
+    // be credited to the modern child (pid 301).
+    let jsonl = r#"{"process_kprobe":{"process":{"pid":300,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_execve","args":[{"string_arg":"/usr/local/bin/tracegap-canary"}]}}"#;
+    let bin = Some("/usr/local/bin/tracegap-canary");
+    let classic = leg("exec", ProbeRole::ClassicControl, Some(300), bin);
+    let modern = leg("exec", ProbeRole::ModernVariant, Some(301), bin);
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("exec", classic, modern)],
+        &parse(jsonl),
+    );
+    let finding = &report.findings[0];
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 0));
+    assert_eq!(finding.status, VisibilityState::BlindSpot);
+}
+
+#[test]
+fn process_pair_counts_creation_hooks_not_the_childs_exec() {
+    // Real naive-policy shape (Tetragon 1.8): fork() is seen as __x64_sys_clone in the orchestrator
+    // (pid 100) with the child PID as return value; clone3 has no hook. Both children then execve
+    // the canary, which says nothing about whether process *creation* was visible.
+    let jsonl = concat!(
+        r#"{"process_kprobe":{"process":{"pid":100,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_clone","args":[{"size_arg":"18874385"}],"return":{"int_arg":300}}}"#,
+        "\n",
+        r#"{"process_kprobe":{"process":{"pid":300,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_execve","args":[{"string_arg":"/usr/local/bin/tracegap-canary"}]}}"#,
+        "\n",
+        r#"{"process_kprobe":{"process":{"pid":301,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_execve","args":[{"string_arg":"/usr/local/bin/tracegap-canary"}]}}"#,
+        "\n",
+        r#"{"process_exec":{"process":{"pid":301,"binary":"/usr/local/bin/tracegap-canary","arguments":"--canary tg-process-modern-abcdef123456 --role modern --pair process"}}}"#,
+    );
+    let bin = Some("/usr/local/bin/tracegap-canary");
+    let classic = leg("process", ProbeRole::ClassicControl, Some(300), bin);
+    let modern = leg("process", ProbeRole::ModernVariant, Some(301), bin);
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("process", classic, modern)],
+        &parse(jsonl),
+    );
+    let finding = &report.findings[0];
+    assert_eq!(finding.classic_hooks, vec!["__x64_sys_clone"]);
+    assert_eq!((finding.classic_events, finding.modern_events), (1, 0));
+    assert_eq!(finding.status, VisibilityState::BlindSpot);
+}
+
+#[test]
+fn net_classic_matches_connect_syscall_tracepoint_without_socket_details() {
+    // Naive policy on kernels where __x64_sys_connect kprobes never fire: the stable
+    // syscalls:sys_enter_connect tracepoint only carries the fd.
+    let jsonl = r#"{"process_tracepoint":{"process":{"pid":500,"binary":"/usr/local/bin/tracegap","arguments":"run"},"subsys":"syscalls","event":"sys_enter_connect","args":[{"int_arg":3}]}}"#;
+    let classic = leg(
+        "net",
+        ProbeRole::ClassicControl,
+        Some(500),
+        Some("127.0.0.1:4000"),
+    );
+    let modern = leg(
+        "net",
+        ProbeRole::ModernVariant,
+        Some(500),
+        Some("127.0.0.1:4001"),
+    );
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("net", classic.clone(), modern.clone())],
+        &parse(jsonl),
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::BlindSpot);
+    assert_eq!(
+        report.findings[0].classic_hooks,
+        vec!["syscalls:sys_enter_connect"]
+    );
+
+    // The same hook from another process is not evidence.
+    let other = jsonl.replace("\"pid\":500", "\"pid\":501");
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("net", classic, modern)],
+        &parse(&other),
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::InvalidControl);
+}
+
+#[test]
+fn exec_memfd_process_exec_only_is_partial_in_live_mode() {
+    let jsonl = concat!(
+        r#"{"process_exec":{"process":{"pid":10,"binary":"/usr/local/bin/tracegap-canary","arguments":"--canary tg-exec-classic-abcdef123456 --role classic --pair exec"}}}"#,
+        "\n",
+        r#"{"process_exec":{"process":{"pid":11,"binary":"/memfd:tg_tg-exec-modern-abcdef123456 (deleted)","arguments":"--canary tg-exec-modern-abcdef123456 --role modern --pair exec"}}}"#,
+    );
+    let classic = leg(
+        "exec",
+        ProbeRole::ClassicControl,
+        Some(10),
+        Some("/usr/local/bin/tracegap-canary"),
+    );
+    let modern = leg(
+        "exec",
+        ProbeRole::ModernVariant,
+        Some(11),
+        Some("/memfd:tg_tg-exec-modern-abcdef123456"),
+    );
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("exec", classic, modern)],
+        &parse(jsonl),
+    );
+    assert_eq!(report.findings[0].status, VisibilityState::Partial);
+    assert_eq!(report.findings[0].modern_hooks, vec!["process_exec"]);
+}
+
+#[test]
+fn events_tagged_with_another_runs_canary_never_match() {
+    let jsonl = r#"{"process_kprobe":{"process":{"pid":500,"binary":"/usr/local/bin/tracegap","arguments":"run"},"function_name":"__x64_sys_openat","args":[{"string_arg":"/tmp/tg-io-classic-ffffffffffff.canary"}]}}"#;
+    let classic = leg(
+        "io",
+        ProbeRole::ClassicControl,
+        Some(500),
+        Some("/tmp/tg-io-classic-abcdef123456.canary"),
+    );
+    let modern = leg(
+        "io",
+        ProbeRole::ModernVariant,
+        Some(500),
+        Some("/tmp/tg-io-modern-abcdef123456.canary"),
+    );
+    let report =
+        correlator::correlate_executions("tetragon", &[pair("io", classic, modern)], &parse(jsonl));
+    assert_eq!(report.findings[0].status, VisibilityState::InvalidControl);
+    assert_eq!(report.findings[0].classic_events, 0);
+}
+
+#[test]
+fn exit_events_are_ignored_by_pid_fallback() {
+    let jsonl =
+        r#"{"process_exit":{"process":{"pid":77,"binary":"/usr/bin/true","arguments":""}}}"#;
+    let classic = leg("process", ProbeRole::ClassicControl, Some(77), None);
+    let modern = leg("process", ProbeRole::ModernVariant, Some(78), None);
+    let report = correlator::correlate_executions(
+        "tetragon",
+        &[pair("process", classic, modern)],
+        &parse(jsonl),
+    );
+    assert_eq!(report.findings[0].classic_events, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Report rendering
+// ---------------------------------------------------------------------------------------------
+
+fn naive_report() -> correlator::CorrelationReport {
+    correlate_file("testdata/naive_policy_tetragon.jsonl")
+}
+
+#[test]
+fn terminal_report_without_color_has_no_ansi_escapes_and_stays_aligned() {
+    let report = naive_report();
+    let plain = reports::render_with_color(&report, OutputFormat::Terminal, false).unwrap();
+    assert!(!plain.contains('\x1b'), "{plain}");
+    assert!(plain.contains("BLIND_SPOT"));
+    assert!(plain.contains("Summary: DETECTED=0  PARTIAL=1  BLIND_SPOT=4  INVALID_CONTROL=0"));
+
+    let colored = reports::render(&report, OutputFormat::Terminal).unwrap();
+    assert!(colored.contains("\x1b[31mBLIND_SPOT\x1b[0m"));
+    // Stripping escapes from the colored output must give exactly the plain output.
+    let stripped = colored
+        .replace("\x1b[31m", "")
+        .replace("\x1b[32m", "")
+        .replace("\x1b[33m", "")
+        .replace("\x1b[35m", "")
+        .replace("\x1b[0m", "");
+    assert_eq!(stripped, plain);
+}
+
+#[test]
+fn sarif_locations_point_to_existing_files_and_rule_names_are_identifiers() {
+    let sarif_str = reports::render(&naive_report(), OutputFormat::Sarif).unwrap();
+    let sarif: serde_json::Value = serde_json::from_str(&sarif_str).unwrap();
+    let run = &sarif["runs"][0];
+
+    assert_eq!(
+        run["tool"]["driver"]["informationUri"],
+        "https://github.com/MRDACC/tracegap"
+    );
+    for rule in run["tool"]["driver"]["rules"].as_array().unwrap() {
+        let name = rule["name"].as_str().unwrap();
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric()), "{name}");
+    }
+    for result in run["results"].as_array().unwrap() {
+        let uri = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert!(
+            Path::new(uri).is_file(),
+            "SARIF location does not exist: {uri}"
+        );
+        assert_ne!(result["level"], "none");
+    }
+}
+
+#[test]
+fn json_report_round_trips() {
+    let report = naive_report();
+    let json = reports::render(&report, OutputFormat::Json).unwrap();
+    let back: correlator::CorrelationReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, report);
+}
+
+#[test]
+fn telemetry_event_json_without_int_args_still_deserializes() {
+    let json = r#"{"sensor":"tetragon","kind":"exec","timestamp":null,"function_name":null,"policy_name":null,"pid":1,"binary":null,"arguments":null,"paths":[],"destinations":[],"canaries":[],"synthetic_path":false}"#;
+    let ev: tracegap::sensors::TelemetryEvent = serde_json::from_str(json).unwrap();
+    assert!(ev.int_args.is_empty());
 }

@@ -50,7 +50,7 @@ Many Linux detection policies hook classic syscall entry points (e.g., `__x64_sy
                                         CLI Matrix | JSON | SARIF Report
 ```
 
-See [docs/architecture.md](./docs/architecture.md) for component details and [docs/adr/0001-differential-control-first.md](./docs/adr/0001-differential-control-first.md) for the control-first design rationale.
+See [docs/architecture.md](./docs/architecture.md) for component details and [docs/adr/0001-differential-control-first.md](./docs/adr/0001-differential-control-first.md) for the control-first design rationale. Open work items and next steps are tracked in [docs/follow-up.md](./docs/follow-up.md).
 
 ---
 
@@ -67,7 +67,8 @@ See [docs/architecture.md](./docs/architecture.md) for component details and [do
 ### Four-State Visibility Classification
 
 - **`DETECTED`** — Both classic control and modern variant captured with equivalent metadata.
-- **`PARTIAL`** — Modern variant triggered an event, but critical context (e.g., backing path or arguments) was degraded or synthetic (`memfd:<canary>`).
+- **`PARTIAL`** — Modern variant triggered an event, but critical context (e.g., backing path or arguments) was degraded or synthetic (`memfd:<canary>`, or `/dev/fd/N` as reported by Tetragon 1.8 for `execveat`).
+- A leg whose probe could not execute at all (e.g. `io_uring` disabled) is reported as `INVALID_CONTROL` with the probe error, never as `BLIND_SPOT`.
 - **`BLIND_SPOT`** — Classic control was captured, but the modern variant left zero trace in the sensor output.
 - **`INVALID_CONTROL`** — Sensor failed to capture even the baseline classic syscall (misconfigured policy or sensor issue; prevents false blind-spot claims).
 
@@ -85,7 +86,7 @@ See [docs/architecture.md](./docs/architecture.md) for component details and [do
 
 ### 1. Offline Verification (No Root / Works on Linux, macOS, and CI)
 
-Validate the Tetragon JSONL parser, differential correlator, and SARIF exporter using the anonymized fixtures in `testdata/`:
+Validate the Tetragon JSONL parser, differential correlator, and SARIF exporter using the fixtures in `testdata/`. `naive_policy_tetragon.jsonl` and `hardened_policy_tetragon.jsonl` are **real, anonymized captures** (Tetragon v1.8.0, Linux 7.3) recorded with `run --save-capture`; `testdata/synthetic/` keeps the original hand-written canary logs for the legacy offline mode:
 
 ```bash
 # Run full unit & integration test suite
@@ -95,9 +96,14 @@ cargo test
 cargo run -- correlate --input testdata/naive_policy_tetragon.jsonl
 cargo run -- correlate --input testdata/hardened_policy_tetragon.jsonl
 
-# Export SARIF v2.1.0 report
+# Export SARIF v2.1.0 report (results point at the policy given by --sarif-policy)
 cargo run -- correlate --input testdata/naive_policy_tetragon.jsonl --format sarif --output reports/tracegap.sarif
+
+# CI gate: exit code 3 if any pair is a blind spot or partial (the report is still written)
+cargo run -- correlate --input testdata/naive_policy_tetragon.jsonl --fail-on blind-spot,partial
 ```
+
+Exit codes: `0` success, `1` error, `2` invalid command line, `3` `--fail-on` matched.
 
 ### 2. Live Linux Lab (Cilium Tetragon + Probes)
 
@@ -108,13 +114,46 @@ cargo build --release
 # Start Tetragon with naive policies (requires Linux + BTF + Docker)
 make lab-up-naive
 
-# Run all 5 benign canary probe pairs and correlate against Tetragon's JSONL log
-sudo ./target/release/tracegap run --events /var/run/cilium/tetragon/tetragon.log
+# Run all 5 benign canary probe pairs and correlate against Tetragon's JSONL log.
+# deploy/docker-compose.yml bind-mounts the export directory to ./tmp/tetragon on the host and
+# exports with mode 0644, so the probes run unprivileged (no sudo needed).
+./target/release/tracegap run --events tmp/tetragon/tetragon.log
 
 # Switch to hardened policies and re-run to confirm blind spots close
 make lab-up-hardened
-sudo ./target/release/tracegap run --events /var/run/cilium/tetragon/tetragon.log
+./target/release/tracegap run --events tmp/tetragon/tetragon.log --save-capture tmp/hardened.capture.jsonl
+
+# Replay a capture offline later (same live correlation rules, no sensor needed)
+./target/release/tracegap correlate --input tmp/hardened.capture.jsonl
 ```
+
+After the probes, `run` waits until the sensor log has been quiet for `--settle-ms` (default 500 ms, capped by `--max-wait-ms`, default 10 s) and reads everything written during the run, **including files rotated away** by Tetragon's size-based rotation (the naive policy's system-wide `openat` tracepoint rotates the default 10 MB log every few seconds on a desktop).
+
+A capture keeps only events from the run's own process tree plus any event used as evidence, but those raw events still contain host metadata (hostname inside exec IDs, working directory, the launching shell's arguments). Anonymize before sharing:
+
+```bash
+scripts/anonymize_capture.py tmp/hardened.capture.jsonl out.jsonl \
+    --hostname "$(hostname)=lab-node" --replace "$PWD=/opt/tracegap" --replace "$HOME=/home/user" \
+    --forbid "$(hostname)" --forbid "$HOME"
+```
+
+### Validated lab results (Tetragon v1.8.0, Linux 7.3 Clang ThinLTO)
+
+| Pair | Naive policy | Classic hook → modern hook | Hardened policy | Classic hook → modern hook |
+| :-- | :-- | :-- | :-- | :-- |
+| exec | `PARTIAL` | `__x64_sys_execve` → `process_exec` only (`/dev/fd/N`) | `DETECTED` | `security_bprm_check` → `security_bprm_check` |
+| io | `BLIND_SPOT` | `syscalls:sys_enter_openat` → — | `DETECTED` | `fd_install` → `fd_install` |
+| net | `BLIND_SPOT` | `syscalls:sys_enter_connect` → — | `DETECTED` | `tcp_connect` → `tcp_connect` |
+| memory | `BLIND_SPOT` | `__x64_sys_ptrace` → — | `DETECTED` | `security_ptrace_traceme` → `__x64_sys_process_vm_writev` |
+| process | `BLIND_SPOT` | `__x64_sys_clone` (child PID from return value) → — | `DETECTED` | `sched:sched_process_fork` → `sched:sched_process_fork` |
+
+Findings from validating the shipped policies against a live sensor:
+
+- **Inlined hooks are silent blind spots.** On this kernel, kprobes on `__x64_sys_openat`, `__x64_sys_connect`, `security_file_open`, `do_dentry_open` and `security_file_post_open` attach successfully but **never fire** (the functions are inlined, e.g. into the `x64_sys_call` syscall dispatcher). The naive policy therefore uses the stable `syscalls:sys_enter_*` tracepoints for those two baselines. TraceGap's control-first design surfaces this as `INVALID_CONTROL` instead of a false "covered".
+- **Hook placement matters.** `tcp_v4_connect` fires before the destination is set (`0.0.0.0:0`); `tcp_connect` sees the real 4-tuple. `security_ptrace_access_check` is not called for `PTRACE_TRACEME`/`POKETEXT`; `security_ptrace_traceme` is.
+- **BPF-LSM hooks** (`lsmhooks: file_open`, `ptrace_traceme`) loaded without errors but emitted no events in this setup, so the hardened policy uses kprobes.
+- Tetragon rejects a single policy that mixes `kprobes` and `tracepoints`; each profile is split across files.
+- Tetragon `v1.3.0` cannot parse the BTF of recent kernels (`parsing .BTF header: header padding`); the lab pins `v1.8.0`.
 
 ---
 
@@ -124,6 +163,8 @@ sudo ./target/release/tracegap run --events /var/run/cilium/tetragon/tetragon.lo
 
 - **eBPF Privilege Dependency:** Live sensor capture requires Linux (`5.15+` with BTF) and privileged capabilities (`CAP_BPF` / `CAP_SYS_ADMIN` or root) to run Cilium Tetragon.
 - **Unprivileged / Non-Linux Environments:** On macOS or unprivileged CI runners, live kernel probes and eBPF capture cannot execute; use `cargo test` and `tracegap correlate --input <fixture.jsonl>` to verify correlation, classification, and SARIF generation offline.
+- **Kernel-specific hooks:** Tracepoint argument indexes (`index: 6`, `index: 7`) count the `common_*` header fields of `/sys/kernel/tracing/events/<subsys>/<event>/format`, and which kernel functions survive inlining depends on the kernel build. Re-validate the policies on your kernel: a hook that never fires shows up as `INVALID_CONTROL`.
+- **PID namespaces:** Live correlation relies on the sensor and TraceGap seeing the same PIDs (the lab runs Tetragon with `pid: host` and TraceGap on the host).
 - **User Namespace Restrictions:** Pair 5 (`clone3` with `CLONE_NEWUSER`) may be restricted by sysctls (`kernel.unprivileged_userns_clone=0` or AppArmor userns restrictions) on some distros; TraceGap cleanly records the fallback/error rather than crashing.
 
 ### Ethical Use & Disclaimer

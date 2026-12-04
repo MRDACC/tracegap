@@ -4,7 +4,7 @@
 
 use super::{ProbeCategory, ProbeSpec};
 #[cfg(target_os = "linux")]
-use super::{ProbeExecution, ProbeRole, wait_child};
+use super::{ProbeExecution, ProbeRole, wait_child, waitpid_retry};
 
 pub const SPEC: ProbeSpec = ProbeSpec {
     id: "memory",
@@ -14,6 +14,10 @@ pub const SPEC: ProbeSpec = ProbeSpec {
     modern_label: "process_vm_writev",
     visibility_risk: "Cross-process memory writes bypassing ptrace hooks",
 };
+
+/// Exit code used by the ptrace child when `PTRACE_TRACEME` is refused.
+#[cfg(target_os = "linux")]
+const TRACEME_DENIED_EXIT: libc::c_int = 3;
 
 #[cfg(target_os = "linux")]
 pub fn run_pair(classic_canary: &str, modern_canary: &str) -> (ProbeExecution, ProbeExecution) {
@@ -43,23 +47,44 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
 
     if pid == 0 {
         // SAFETY: Child requests tracing by its direct parent and stops so parent can poke a harmless stack word.
+        // If PTRACE_TRACEME is denied (Yama ptrace_scope=3, seccomp, LSM), the child must exit instead of
+        // stopping: an untraced stopped child is never reported by `waitpid(.., 0)` and would hang the run.
         unsafe {
-            libc::ptrace(
+            let rc = libc::ptrace(
                 libc::PTRACE_TRACEME,
                 0,
                 std::ptr::null_mut::<libc::c_void>(),
                 std::ptr::null_mut::<libc::c_void>(),
             );
+            if rc < 0 {
+                libc::_exit(TRACEME_DENIED_EXIT);
+            }
             libc::raise(libc::SIGSTOP);
             libc::_exit(0);
         }
     }
 
-    let mut status: libc::c_int = 0;
-    // SAFETY: `pid` is a valid child of this process and `status` is valid writable memory.
-    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-    if waited < 0 || !libc::WIFSTOPPED(status) {
-        let _ = wait_child(pid);
+    let status = match waitpid_retry(pid) {
+        Ok(status) => status,
+        Err(err) => {
+            return ProbeExecution {
+                pair_id: SPEC.id.to_string(),
+                role: ProbeRole::ClassicControl,
+                canary: canary.to_string(),
+                pid: Some(pid as u32),
+                target_hint: Some(format!("pid:{pid}")),
+                succeeded: false,
+                notes: Some(err),
+            };
+        }
+    };
+    if !libc::WIFSTOPPED(status) {
+        // The child already terminated (and has been reaped by the wait above).
+        let note = if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACEME_DENIED_EXIT {
+            "PTRACE_TRACEME was denied (check kernel.yama.ptrace_scope / seccomp)".to_string()
+        } else {
+            format!("ptrace child did not enter stopped state (status={status})")
+        };
         return ProbeExecution {
             pair_id: SPEC.id.to_string(),
             role: ProbeRole::ClassicControl,
@@ -67,7 +92,7 @@ fn run_classic_ptrace(canary: &str) -> ProbeExecution {
             pid: Some(pid as u32),
             target_hint: Some(format!("pid:{pid}")),
             succeeded: false,
-            notes: Some("ptrace child did not enter stopped state".to_string()),
+            notes: Some(note),
         };
     }
 

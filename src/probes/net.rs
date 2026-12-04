@@ -2,9 +2,9 @@
 // Copyright (C) 2026 David Cordeiro
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{ProbeCategory, ProbeSpec};
 #[cfg(target_os = "linux")]
-use super::{ProbeExecution, ProbeRole};
+use super::{ACCEPT_TIMEOUT, ProbeExecution, ProbeRole, accept_with_timeout};
+use super::{ProbeCategory, ProbeSpec};
 
 pub const SPEC: ProbeSpec = ProbeSpec {
     id: "net",
@@ -64,12 +64,9 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
         }
     };
 
-    let accept_handle = std::thread::spawn(move || listener.accept().is_ok());
-
     // SAFETY: Valid AF_INET/SOCK_STREAM socket arguments.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if sock < 0 {
-        let _ = accept_handle.join();
         return ProbeExecution {
             pair_id: SPEC.id.to_string(),
             role: ProbeRole::ClassicControl,
@@ -102,9 +99,11 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
         None
     };
 
+    // The kernel completes the loopback handshake and queues the connection on the listener's
+    // backlog, so it can be accepted after `connect` returns without a helper thread.
+    let accepted = connect_err.is_none() && accept_with_timeout(&listener, ACCEPT_TIMEOUT);
     // SAFETY: `sock` is an open socket fd owned by this function.
     unsafe { libc::close(sock) };
-    let accepted = accept_handle.join().unwrap_or(false);
 
     ProbeExecution {
         pair_id: SPEC.id.to_string(),
@@ -113,7 +112,9 @@ fn run_classic_connect(canary: &str) -> ProbeExecution {
         pid: Some(std::process::id()),
         target_hint: Some(addr.to_string()),
         succeeded: connect_err.is_none() && accepted,
-        notes: connect_err,
+        notes: connect_err.or_else(|| {
+            (!accepted).then(|| "loopback listener did not receive the connection".to_string())
+        }),
     }
 }
 
@@ -136,12 +137,9 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
         }
     };
 
-    let accept_handle = std::thread::spawn(move || listener.accept().is_ok());
-
     let mut ring = match IoUring::new(4) {
         Ok(r) => r,
         Err(err) => {
-            let _ = accept_handle.join();
             return ProbeExecution {
                 pair_id: SPEC.id.to_string(),
                 role: ProbeRole::ModernVariant,
@@ -157,7 +155,6 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
     // SAFETY: Valid AF_INET/SOCK_STREAM socket arguments.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if sock < 0 {
-        let _ = accept_handle.join();
         return ProbeExecution {
             pair_id: SPEC.id.to_string(),
             role: ProbeRole::ModernVariant,
@@ -182,16 +179,19 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
     .user_data(1);
 
     // SAFETY: `sa` remains alive on stack until `submit_and_wait` completes.
-    unsafe {
-        let _ = ring.submission().push(&connect_e);
-    }
+    let pushed = unsafe { ring.submission().push(&connect_e).is_ok() };
 
-    let submit_res = ring.submit_and_wait(1);
+    // Never wait on an empty ring: with nothing queued `submit_and_wait(1)` would block forever.
+    let submit_res = if pushed {
+        ring.submit_and_wait(1)
+    } else {
+        Err(std::io::Error::other("io_uring submission queue full"))
+    };
     let cqe_res = ring.completion().next().map(|c| c.result());
+    let accepted = cqe_res == Some(0) && accept_with_timeout(&listener, ACCEPT_TIMEOUT);
 
     // SAFETY: `sock` is an open socket fd owned by this function.
     unsafe { libc::close(sock) };
-    let accepted = accept_handle.join().unwrap_or(false);
 
     match (submit_res, cqe_res) {
         (Ok(_), Some(res)) if res == 0 && accepted => ProbeExecution {
@@ -210,10 +210,14 @@ fn run_modern_io_uring_connect(canary: &str) -> ProbeExecution {
             pid: Some(std::process::id()),
             target_hint: Some(addr.to_string()),
             succeeded: false,
-            notes: Some(format!(
-                "IORING_OP_CONNECT failed: {}",
-                std::io::Error::from_raw_os_error(-res)
-            )),
+            notes: Some(if res < 0 {
+                format!(
+                    "IORING_OP_CONNECT failed: {}",
+                    std::io::Error::from_raw_os_error(-res)
+                )
+            } else {
+                "loopback listener did not receive the connection".to_string()
+            }),
         },
         (Err(err), _) => ProbeExecution {
             pair_id: SPEC.id.to_string(),

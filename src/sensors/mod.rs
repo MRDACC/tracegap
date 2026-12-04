@@ -34,6 +34,9 @@ pub struct TelemetryEvent {
     pub destinations: Vec<String>,
     pub canaries: Vec<String>,
     pub synthetic_path: bool,
+    /// Numeric hook arguments (e.g. the target PID of `process_vm_writev` or `ptrace`).
+    #[serde(default)]
+    pub int_args: Vec<i64>,
 }
 
 impl TelemetryEvent {

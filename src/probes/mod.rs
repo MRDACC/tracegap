@@ -228,17 +228,61 @@ pub(crate) fn build_canary_c_args(
     ])
 }
 
+/// `waitpid(pid, &status, 0)`, retried on `EINTR`; returns the raw wait status.
+#[cfg(target_os = "linux")]
+pub(crate) fn waitpid_retry(pid: libc::pid_t) -> Result<libc::c_int, String> {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is a child PID created by this process and `status` is valid writable stack memory.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if waited >= 0 {
+            return Ok(status);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("waitpid({pid}) failed: {err}"));
+        }
+    }
+}
+
+/// Waits up to `timeout` for a pending connection on `listener` and accepts it.
+///
+/// Used instead of a blocking `accept()` on a helper thread: if the probe's connect never
+/// happens, a blocking accept would hang the whole run forever. Keeping the orchestrator
+/// single-threaded also keeps the later `fork()` calls in other probes sound.
+#[cfg(target_os = "linux")]
+pub(crate) fn accept_with_timeout(
+    listener: &std::net::TcpListener,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(remaining.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd` is a valid, initialized pollfd array of length 1.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+        if rc > 0 {
+            return listener.accept().is_ok();
+        }
+        if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// How long a loopback probe waits for its own connection to reach the listener.
+#[cfg(target_os = "linux")]
+pub(crate) const ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(target_os = "linux")]
 pub(crate) fn wait_child(pid: libc::pid_t) -> Result<i32, String> {
-    let mut status: libc::c_int = 0;
-    // SAFETY: `pid` is a valid child PID created by this process and `status` is valid writable stack memory.
-    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-    if waited < 0 {
-        return Err(format!(
-            "waitpid({pid}) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let status = waitpid_retry(pid)?;
     if libc::WIFEXITED(status) {
         Ok(libc::WEXITSTATUS(status))
     } else if libc::WIFSIGNALED(status) {

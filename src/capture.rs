@@ -1,0 +1,119 @@
+// TraceGap — Differential blind-spot profiler for Linux eBPF telemetry.
+// Copyright (C) 2026 David Cordeiro
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Self-describing capture files: a `tracegap run` that can be replayed offline exactly.
+//!
+//! A capture is a JSONL file whose first line is a TraceGap header holding the probe executions
+//! (PIDs, canaries, hints), followed by the raw sensor lines recorded during the run. `tracegap
+//! correlate` detects the header and re-runs the live correlation rules, so a capture taken from a
+//! real sensor reproduces the live report. Sensor parsers skip the header line (unknown event type).
+
+use crate::correlator;
+use crate::probes::PairExecution;
+use crate::sensors::TelemetryEvent;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+/// Current capture format version.
+pub const CAPTURE_VERSION: u32 = 1;
+
+/// Metadata stored on the first line of a capture file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureHeader {
+    pub version: u32,
+    pub sensor: String,
+    /// PID of the `tracegap run` process that executed the probes.
+    pub orchestrator_pid: u32,
+    pub executions: Vec<PairExecution>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HeaderLine<T> {
+    tracegap_capture: T,
+}
+
+/// Serializes the header as a single JSONL line (with trailing newline).
+pub fn header_line(header: &CaptureHeader) -> Result<String, String> {
+    serde_json::to_string(&HeaderLine {
+        tracegap_capture: header,
+    })
+    .map(|s| format!("{s}\n"))
+    .map_err(|e| format!("failed to serialize capture header: {e}"))
+}
+
+/// Reads the capture header if `path` starts with one (`Ok(None)` for a plain sensor log).
+pub fn read_header(path: &Path) -> Result<Option<CaptureHeader>, String> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        // Not a capture we can read: let the sensor reader report the problem in its own words.
+        Err(_) => return Ok(None),
+    };
+    let mut reader = BufReader::new(file);
+    let mut first = String::new();
+    // Plain logs can have very long lines; only a line that starts like a header is parsed.
+    reader
+        .read_line(&mut first)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let trimmed = first.trim();
+    if !trimmed.starts_with("{\"tracegap_capture\"") {
+        return Ok(None);
+    }
+    let line: HeaderLine<CaptureHeader> = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid TraceGap capture header in {}: {e}", path.display()))?;
+    if line.tracegap_capture.version != CAPTURE_VERSION {
+        return Err(format!(
+            "unsupported capture version {} in {} (expected {CAPTURE_VERSION})",
+            line.tracegap_capture.version,
+            path.display()
+        ));
+    }
+    Ok(Some(line.tracegap_capture))
+}
+
+/// Selects the raw sensor lines worth keeping in a capture: events from the run's own process
+/// tree (orchestrator and probe children) plus any event that is evidence for a probe leg.
+/// Unrelated host activity is dropped, which keeps captures small and free of other processes'
+/// data. Lines the parser cannot normalize are dropped too.
+pub fn select_capture_lines<'a>(
+    raw: &'a str,
+    header: &CaptureHeader,
+    parse_line: impl Fn(&str) -> Option<TelemetryEvent>,
+) -> Vec<&'a str> {
+    let mut pids: HashSet<u32> = HashSet::from([header.orchestrator_pid]);
+    for pair in &header.executions {
+        pids.extend(pair.classic.pid);
+        pids.extend(pair.modern.pid);
+    }
+    raw.lines()
+        .filter(|line| {
+            let Some(ev) = parse_line(line) else {
+                return false;
+            };
+            ev.pid.is_some_and(|p| pids.contains(&p))
+                || header.executions.iter().any(|pair| {
+                    correlator::is_leg_evidence(&ev, &pair.classic)
+                        || correlator::is_leg_evidence(&ev, &pair.modern)
+                })
+        })
+        .collect()
+}
+
+/// Correlates a file offline: a capture replays the live rules against its recorded executions;
+/// a plain sensor log falls back to canary-token correlation.
+pub fn correlate_path(
+    sensor: &impl crate::sensors::TelemetrySensor,
+    path: &Path,
+) -> Result<correlator::CorrelationReport, String> {
+    let header = read_header(path)?;
+    let events = sensor.read_jsonl_file(path)?;
+    Ok(match header {
+        Some(header) => {
+            correlator::correlate_executions(&header.sensor, &header.executions, &events)
+        }
+        None => correlator::correlate_offline(sensor.name(), &events),
+    })
+}

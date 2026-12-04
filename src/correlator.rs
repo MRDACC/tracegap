@@ -2,7 +2,7 @@
 // Copyright (C) 2026 David Cordeiro
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::probes::{self, PairExecution, ProbeRole, ProbeSpecSnapshot};
+use crate::probes::{self, PairExecution, ProbeExecution, ProbeRole, ProbeSpecSnapshot};
 use crate::sensors::{EventKind, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -82,14 +82,19 @@ pub fn correlate_executions(
     for pair in executions {
         let classic_matches: Vec<&TelemetryEvent> = events
             .iter()
-            .filter(|ev| matches_execution(ev, &pair.classic))
+            .filter(|ev| is_leg_evidence(ev, &pair.classic))
             .collect();
         let modern_matches: Vec<&TelemetryEvent> = events
             .iter()
-            .filter(|ev| matches_execution(ev, &pair.modern))
+            .filter(|ev| is_leg_evidence(ev, &pair.modern))
             .collect();
 
-        let finding = classify_pair(pair.spec.clone(), &classic_matches, &modern_matches);
+        let finding = classify_pair(
+            pair.spec.clone(),
+            &classic_matches,
+            &modern_matches,
+            Some((&pair.classic, &pair.modern)),
+        );
         summary.record(finding.status);
         findings.push(finding);
     }
@@ -115,19 +120,21 @@ pub fn correlate_offline(sensor: &str, events: &[TelemetryEvent]) -> Correlation
         let classic_matches: Vec<&TelemetryEvent> = events
             .iter()
             .filter(|ev| has_canary_prefix(ev, &classic_prefix))
+            .filter(|ev| counts_for_pair(ev, spec.id, ProbeRole::ClassicControl))
             .collect();
         let modern_matches: Vec<&TelemetryEvent> = events
             .iter()
             .filter(|ev| has_canary_prefix(ev, &modern_prefix))
+            .filter(|ev| counts_for_pair(ev, spec.id, ProbeRole::ModernVariant))
             .collect();
 
-        // In offline mode, skip pairs that were not part of the fixture unless events exist for them,
-        // or include all pairs when any pair is present? Including all catalog pairs shows complete matrix
-        // (and marks uncaptured controls as INVALID_CONTROL). If fixture targets a single pair, still explicit.
+        // Every catalog pair is reported so the matrix is complete; pairs absent from the capture
+        // surface as INVALID_CONTROL instead of being silently dropped.
         let finding = classify_pair(
             ProbeSpecSnapshot::from(spec),
             &classic_matches,
             &modern_matches,
+            None,
         );
         summary.record(finding.status);
         findings.push(finding);
@@ -141,6 +148,31 @@ pub fn correlate_offline(sensor: &str, events: &[TelemetryEvent]) -> Correlation
     }
 }
 
+/// Pairs whose two legs both run inside the orchestrator process (no dedicated child per leg),
+/// so the PID cannot tell the legs apart.
+fn legs_share_orchestrator_pid(pair_id: &str) -> bool {
+    matches!(pair_id, "io" | "net")
+}
+
+/// Returns true if `ev` is telemetry evidence for the probe leg `exec` (live correlation rules).
+pub fn is_leg_evidence(ev: &TelemetryEvent, exec: &ProbeExecution) -> bool {
+    matches_execution(ev, exec) && counts_for_pair(ev, &exec.pair_id, exec.role)
+}
+
+/// Pair-specific filter applied after an event has been attributed to a leg.
+///
+/// Legs that spawn a canary child (`exec`, `process`) see that child carry the canary in its
+/// arguments for its whole life, so everything it does afterwards (loading libraries, exiting, ...)
+/// would otherwise count as evidence — e.g. a `sys_enter_openat` tracepoint from the memfd child
+/// would turn a fileless exec into a "deep hook" detection. Only the hook family the pair actually
+/// measures counts: exec hooks for `exec`, process-creation hooks for `process`.
+fn counts_for_pair(ev: &TelemetryEvent, pair_id: &str, role: ProbeRole) -> bool {
+    match pair_id {
+        "exec" | "process" => matches_pair_semantics(ev, pair_id, role),
+        _ => true,
+    }
+}
+
 fn matches_execution(ev: &TelemetryEvent, exec: &probes::ProbeExecution) -> bool {
     if ev.contains_canary(&exec.canary) {
         return true;
@@ -149,26 +181,55 @@ fn matches_execution(ev: &TelemetryEvent, exec: &probes::ProbeExecution) -> bool
     if !ev.canaries.is_empty() {
         return false;
     }
+    let dedicated_child = !legs_share_orchestrator_pid(&exec.pair_id);
+    // A path/endpoint hint is enough for legs that share the orchestrator PID. Legs with a
+    // dedicated child (exec, process, memory) may share the same hint — e.g. every leg that
+    // execs `tracegap-canary` — so the PID must agree as well to avoid cross-pair matches.
     if let Some(hint) = &exec.target_hint
         && ev.matches_target_hint(hint)
+        && (!dedicated_child || pids_compatible(ev.pid, exec.pid))
     {
         return true;
     }
     // When an event provides explicit paths or socket destinations, require them to match
-    // `target_hint` rather than falling back to the shared orchestrator PID.
+    // `target_hint` rather than falling back to PID semantics.
     if !ev.paths.is_empty() || !ev.destinations.is_empty() {
         return false;
     }
-    // Only fall back to PID + hook semantics for pairs that spawn a dedicated child PID per leg
-    // or have distinct syscall/hook identities per leg.
-    if let Some(pid) = exec.pid
-        && ev.pid == Some(pid)
-        && ev.kind != EventKind::Exit
-        && !matches!(exec.pair_id.as_str(), "io" | "net")
-    {
+    let Some(pid) = exec.pid else {
+        return false;
+    };
+    if ev.kind == EventKind::Exit {
+        return false;
+    }
+    if !dedicated_child {
+        // Legs sharing the orchestrator PID can only be told apart by hook identity. The classic
+        // network leg is the only one issuing a connect *syscall* (io_uring's IORING_OP_CONNECT
+        // never does), so a syscall-level connect hook without socket details (e.g. the
+        // `syscalls:sys_enter_connect` tracepoint) from the orchestrator belongs to it.
+        return exec.pair_id == "net"
+            && exec.role == ProbeRole::ClassicControl
+            && ev.pid == Some(pid)
+            && is_connect_syscall_hook(ev.function_name.as_deref().unwrap_or(""));
+    }
+    // Either the child itself emitted the event (execve, PTRACE_TRACEME, ...), or the orchestrator
+    // acted on the child and the hook recorded the child's PID as a numeric argument
+    // (e.g. `process_vm_writev(pid, ...)`, `ptrace(PTRACE_POKETEXT, pid, ...)`).
+    if ev.pid == Some(pid) || ev.int_args.contains(&i64::from(pid)) {
         return matches_pair_semantics(ev, &exec.pair_id, exec.role);
     }
     false
+}
+
+fn is_connect_syscall_hook(func: &str) -> bool {
+    func.contains("sys_enter_connect") || func.ends_with("sys_connect")
+}
+
+fn pids_compatible(event_pid: Option<u32>, exec_pid: Option<u32>) -> bool {
+    match (event_pid, exec_pid) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 fn matches_pair_semantics(ev: &TelemetryEvent, pair_id: &str, role: ProbeRole) -> bool {
@@ -199,32 +260,54 @@ fn classify_pair(
     spec: ProbeSpecSnapshot,
     classic_matches: &[&TelemetryEvent],
     modern_matches: &[&TelemetryEvent],
+    legs: Option<(&ProbeExecution, &ProbeExecution)>,
 ) -> PairFinding {
-    let classic_hooks = collect_hook_names(classic_matches);
-    let modern_hooks = collect_hook_names(modern_matches);
+    let finding = |status: VisibilityState, rationale: String| PairFinding {
+        spec: spec.clone(),
+        status,
+        classic_events: classic_matches.len(),
+        modern_events: modern_matches.len(),
+        classic_hooks: collect_hook_names(classic_matches),
+        modern_hooks: collect_hook_names(modern_matches),
+        rationale,
+    };
+    let (classic_leg, modern_leg) = match legs {
+        Some((c, m)) => (Some(c), Some(m)),
+        None => (None, None),
+    };
 
     if classic_matches.is_empty() {
-        return PairFinding {
-            spec,
-            status: VisibilityState::InvalidControl,
-            classic_events: 0,
-            modern_events: modern_matches.len(),
-            classic_hooks,
-            modern_hooks,
-            rationale: "Sensor failed to capture the classic control syscall; baseline policy or sensor configuration is invalid.".to_string(),
-        };
+        if let Some(leg) = classic_leg.filter(|l| !l.succeeded) {
+            return finding(
+                VisibilityState::InvalidControl,
+                format!(
+                    "Classic control probe failed to execute ({}); the pair cannot be assessed.",
+                    failure_note(leg)
+                ),
+            );
+        }
+        return finding(
+            VisibilityState::InvalidControl,
+            "Sensor failed to capture the classic control syscall; baseline policy or sensor configuration is invalid.".to_string(),
+        );
     }
 
     if modern_matches.is_empty() {
-        return PairFinding {
-            spec,
-            status: VisibilityState::BlindSpot,
-            classic_events: classic_matches.len(),
-            modern_events: 0,
-            classic_hooks,
-            modern_hooks,
-            rationale: "Classic control was captured, but the modern kernel variant produced zero telemetry events.".to_string(),
-        };
+        // A modern leg that never ran (e.g. io_uring disabled by sysctl or seccomp) produces no
+        // telemetry by construction: reporting BLIND_SPOT would be a false positive.
+        if let Some(leg) = modern_leg.filter(|l| !l.succeeded) {
+            return finding(
+                VisibilityState::InvalidControl,
+                format!(
+                    "Classic control was captured, but the modern variant probe failed to execute ({}); a blind spot cannot be claimed.",
+                    failure_note(leg)
+                ),
+            );
+        }
+        return finding(
+            VisibilityState::BlindSpot,
+            "Classic control was captured, but the modern kernel variant produced zero telemetry events.".to_string(),
+        );
     }
 
     let has_deep_hook = modern_matches.iter().any(|ev| {
@@ -236,27 +319,21 @@ fn classify_pair(
     let has_synthetic_only = modern_matches.iter().any(|ev| ev.synthetic_path) && !has_deep_hook;
 
     if has_synthetic_only {
-        return PairFinding {
-            spec,
-            status: VisibilityState::Partial,
-            classic_events: classic_matches.len(),
-            modern_events: modern_matches.len(),
-            classic_hooks,
-            modern_hooks,
-            rationale: "Modern variant emitted only synthetic/degraded execution metadata (memfd) without matching kprobe/LSM hook coverage.".to_string(),
-        };
+        return finding(
+            VisibilityState::Partial,
+            "Modern variant emitted only synthetic/degraded execution metadata (memfd) without matching kprobe/LSM hook coverage.".to_string(),
+        );
     }
 
-    PairFinding {
-        spec,
-        status: VisibilityState::Detected,
-        classic_events: classic_matches.len(),
-        modern_events: modern_matches.len(),
-        classic_hooks,
-        modern_hooks,
-        rationale: "Both classic control and modern variant captured with telemetry hook coverage."
+    finding(
+        VisibilityState::Detected,
+        "Both classic control and modern variant captured with telemetry hook coverage."
             .to_string(),
-    }
+    )
+}
+
+fn failure_note(leg: &ProbeExecution) -> &str {
+    leg.notes.as_deref().unwrap_or("no details recorded")
 }
 
 fn collect_hook_names(events: &[&TelemetryEvent]) -> Vec<String> {

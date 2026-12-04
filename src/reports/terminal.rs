@@ -7,6 +7,11 @@ use std::fmt::Write as _;
 
 /// Renders an ANSI-colored visibility matrix suitable for terminal inspection.
 pub fn render(report: &CorrelationReport) -> String {
+    render_with_color(report, true)
+}
+
+/// Renders the visibility matrix, with or without ANSI colors (use `false` for files and pipes).
+pub fn render_with_color(report: &CorrelationReport, color: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -21,7 +26,11 @@ pub fn render(report: &CorrelationReport) -> String {
     let _ = writeln!(out, "{}", "-".repeat(100));
 
     for finding in &report.findings {
-        let status_label = colorize_status(finding.status);
+        let status_label = if color {
+            colorize_status(finding.status).to_string()
+        } else {
+            format!("{:<17}", finding.status.to_string())
+        };
         let counts = format!("{}/{}", finding.classic_events, finding.modern_events);
         let _ = writeln!(
             out,
