@@ -19,8 +19,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// Current capture format version.
-pub const CAPTURE_VERSION: u32 = 1;
+/// Current capture format version written by `run --save-capture`.
+///
+/// Version 2 adds `syscall_arg` and `new_user_ns` on probe legs; version 1 captures remain
+/// readable with those fields defaulted.
+pub const CAPTURE_VERSION: u32 = 2;
+/// Lowest capture format version accepted when reading.
+pub const MIN_CAPTURE_VERSION: u32 = 1;
 
 /// Metadata stored on the first line of a capture file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,9 +70,9 @@ pub fn read_header(path: &Path) -> Result<Option<CaptureHeader>, String> {
     }
     let line: HeaderLine<CaptureHeader> = serde_json::from_str(trimmed)
         .map_err(|e| format!("invalid TraceGap capture header in {}: {e}", path.display()))?;
-    if line.tracegap_capture.version != CAPTURE_VERSION {
+    if !(MIN_CAPTURE_VERSION..=CAPTURE_VERSION).contains(&line.tracegap_capture.version) {
         return Err(format!(
-            "unsupported capture version {} in {} (expected {CAPTURE_VERSION})",
+            "unsupported capture version {} in {} (supported: {MIN_CAPTURE_VERSION}..={CAPTURE_VERSION})",
             line.tracegap_capture.version,
             path.display()
         ));
@@ -125,4 +130,32 @@ pub fn correlate_path(
         }
         None => correlator::correlate_offline(sensor.name(), &events),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_header_accepts_v1_and_v2_and_rejects_others() {
+        let dir = std::env::temp_dir().join(format!("tracegap-cap-ver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (version, ok) in [(0, false), (1, true), (2, true), (3, false)] {
+            let path = dir.join(format!("v{version}.capture"));
+            let line = format!(
+                "{{\"tracegap_capture\":{{\"version\":{version},\"sensor\":\"tetragon\",\"orchestrator_pid\":1,\"executions\":[]}}}}\n"
+            );
+            std::fs::write(&path, line).unwrap();
+            let res = read_header(&path);
+            if ok {
+                assert_eq!(res.unwrap().unwrap().version, version);
+            } else {
+                assert!(
+                    res.unwrap_err().contains("unsupported capture version"),
+                    "version {version} should be rejected"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

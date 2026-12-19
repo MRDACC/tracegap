@@ -34,13 +34,13 @@ enum Command {
     /// List all supported classic vs. modern probe pairs.
     ListProbes,
 
-    /// Execute benign probe pairs and correlate against a live Tetragon JSONL log.
+    /// Execute benign probe pairs and correlate against a live sensor log (chosen with `--sensor`).
     Run {
         /// Optional single pair ID to run (see `list-probes`).
         #[arg(long, value_parser = pair_ids())]
         pair: Option<String>,
 
-        /// Path to the live sensor log (Tetragon JSONL export or auditd log).
+        /// Path to the live sensor log (Tetragon, Falco, or auditd; chosen with `--sensor`).
         #[arg(long)]
         events: Option<PathBuf>,
 
@@ -102,9 +102,9 @@ struct ReportArgs {
     #[arg(long, value_enum, value_delimiter = ',')]
     fail_on: Vec<FailOn>,
 
-    /// Repository-relative policy file that SARIF results point to.
-    #[arg(long, default_value = reports::sarif::DEFAULT_POLICY_URI)]
-    sarif_policy: String,
+    /// Repository-relative policy file that SARIF results point to (defaults to the sensor's naive policy).
+    #[arg(long)]
+    sarif_policy: Option<String>,
 }
 
 /// Visibility states that can fail a CI gate.

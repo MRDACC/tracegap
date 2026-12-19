@@ -197,6 +197,37 @@ fn fail_on_gate_sets_exit_code_three_and_still_writes_report() {
 }
 
 #[test]
+fn sarif_default_policy_follows_sensor() {
+    for (input, expected_uri) in [
+        (
+            "testdata/naive_policy_tetragon.jsonl",
+            "policies/naive/syscall-naive-policy.yaml",
+        ),
+        (
+            "testdata/vm/falco_naive.capture",
+            "policies/falco/naive.yaml",
+        ),
+        (
+            "testdata/vm/auditd_naive.capture",
+            "policies/auditd/naive.rules",
+        ),
+    ] {
+        let out = tracegap(&["correlate", "--input", input, "--format", "sarif"]);
+        assert!(out.status.success(), "{input}: {}", stderr(&out));
+        let sarif: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        assert!(!results.is_empty(), "{input} should report gaps");
+        for result in results {
+            let uri = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .unwrap();
+            assert_eq!(uri, expected_uri, "for {input}");
+            assert!(std::path::Path::new(uri).exists(), "missing policy {uri}");
+        }
+    }
+}
+
+#[test]
 fn sarif_policy_option_sets_result_locations() {
     let out = tracegap(&[
         "correlate",
@@ -239,7 +270,7 @@ fn saved_capture_replays_to_the_same_report() {
     ]);
     assert!(live.status.success(), "{}", stderr(&live));
     let header = std::fs::read_to_string(&capture).unwrap();
-    assert!(header.starts_with("{\"tracegap_capture\":{\"version\":1"));
+    assert!(header.starts_with("{\"tracegap_capture\":{\"version\":2"));
 
     let replay = tracegap(&[
         "correlate",

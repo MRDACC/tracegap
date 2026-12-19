@@ -24,6 +24,9 @@ import sys
 DEFAULT_TRACEFS = "/sys/kernel/tracing"
 SUBSYSTEM = re.compile(r"""^\s*-\s*subsystem:\s*["']?(\w+)""")
 EVENT = re.compile(r"""^\s*event:\s*["']?(\w+)""")
+LEAVE_TRACEPOINT = re.compile(
+    r"^\s*(?:(?:kprobes|lsmhooks|uprobes|usdt):\s*(?:#.*)?$|-\s*(?:call|hook):|---\s*$)"
+)
 INDEX = re.compile(r"^(\s*-\s*index:\s*)(\d+)(\s*#\s*(\w+).*)$")
 SELECTOR_INDEX = re.compile(r"^(\s*-\s*index:\s*)(\d+)\s*$")
 
@@ -46,7 +49,9 @@ def check_policy(text, read_format):
     moved = {}  # old -> right index of the current event, to keep its selectors consistent
     problems, out = [], []
     for number, line in enumerate(text.split("\n"), 1):
-        if match := SUBSYSTEM.match(line):
+        if LEAVE_TRACEPOINT.match(line):
+            subsystem, event, names, moved = None, None, [], {}
+        elif match := SUBSYSTEM.match(line):
             subsystem, event, names, moved = match.group(1), None, [], {}
         elif subsystem and (match := EVENT.match(line)):
             event = match.group(1)

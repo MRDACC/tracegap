@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Linux Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          pkg_version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [ "$TAG" != "v$pkg_version" ]; then
+            echo "error: tag $TAG does not match Cargo.toml version v$pkg_version" >&2
+            exit 1
+          fi
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run offline test suite
+        run: cargo test --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="tracegap-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${name}"
+          cp target/release/tracegap target/release/tracegap-canary LICENSE README.md CHANGELOG.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS.txt)
+
+      - name: Extract changelog notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v ver="$version" '
+            $0 ~ "^## " ver "( |$)" { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > dist/release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="tracegap-${TAG}-x86_64-unknown-linux-gnu"
+          if [ -s dist/release-notes.md ]; then
+            gh release create "$TAG" \
+              "dist/${name}.tar.gz" \
+              dist/SHA256SUMS.txt \
+              --title "TraceGap ${TAG}" \
+              --notes-file dist/release-notes.md
+          else
+            gh release create "$TAG" \
+              "dist/${name}.tar.gz" \
+              dist/SHA256SUMS.txt \
+              --title "TraceGap ${TAG}" \
+              --generate-notes
+          fi

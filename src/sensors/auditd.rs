@@ -52,6 +52,64 @@ impl TelemetrySensor for AuditdSensor {
             .filter(|record| !record.is_empty())
             .collect()
     }
+
+    fn parse_live_chunk(
+        &self,
+        chunk: &str,
+        pending: &mut String,
+    ) -> Result<Vec<TelemetryEvent>, String> {
+        let pending_stamp = pending
+            .lines()
+            .find_map(|line| parse_record(line.trim_end()).map(|r| r.stamp));
+        let continues_pending = pending_stamp.is_some_and(|stamp| {
+            chunk
+                .lines()
+                .filter_map(|line| parse_record(line.trim_end()))
+                .any(|r| r.stamp == stamp)
+        });
+        let combined: std::borrow::Cow<'_, str> = if continues_pending {
+            let mut merged = String::with_capacity(pending.len() + chunk.len());
+            merged.push_str(pending);
+            merged.push_str(chunk);
+            std::borrow::Cow::Owned(merged)
+        } else {
+            pending.clear();
+            std::borrow::Cow::Borrowed(chunk)
+        };
+        let groups = match group_records(&combined) {
+            Ok(groups) => groups,
+            Err(err) => {
+                pending.clear();
+                return Err(err);
+            }
+        };
+        let mut events = Vec::new();
+        for group in &groups {
+            events_of(group, &mut events);
+        }
+        let trailing = combined
+            .lines()
+            .rev()
+            .find_map(|line| parse_record(line.trim_end()))
+            .filter(|last| last.kind != "EOE")
+            .map(|last| last.stamp);
+        *pending = match trailing {
+            Some(stamp) => groups
+                .iter()
+                .find(|g| g.first().is_some_and(|r| r.stamp == stamp))
+                .map(|g| {
+                    let mut buf = String::new();
+                    for r in g {
+                        buf.push_str(r.line);
+                        buf.push('\n');
+                    }
+                    buf
+                })
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        Ok(events)
+    }
 }
 
 struct Record<'a> {
@@ -484,5 +542,46 @@ mod tests {
         ] {
             let _ = AuditdSensor.parse_jsonl_str(odd);
         }
+    }
+
+    #[test]
+    fn live_chunk_rejoins_split_group_and_clears_on_eoe_or_new_stamp() {
+        let mut pending = String::new();
+        let first = AuditdSensor
+            .parse_live_chunk(
+                "type=SYSCALL msg=audit(1.0:10): arch=c000003e syscall=59 pid=9 exe=\"/bin/c\"\n",
+                &mut pending,
+            )
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(!first[0].contains_canary("tg-sentinel-flush-abc"));
+        assert!(!pending.is_empty());
+
+        let second = AuditdSensor
+            .parse_live_chunk(
+                "type=EXECVE msg=audit(1.0:10): argc=3 a0=\"c\" a1=\"--canary\" a2=\"tg-sentinel-flush-abc\"\n",
+                &mut pending,
+            )
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].contains_canary("tg-sentinel-flush-abc"));
+
+        // A subsequent unrelated stamp drops the old pending group instead of re-emitting it.
+        let third = AuditdSensor
+            .parse_live_chunk(
+                "type=SYSCALL msg=audit(1.0:11): arch=c000003e syscall=257 pid=1 exe=\"/bin/x\"\n",
+                &mut pending,
+            )
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].pid, Some(1));
+        assert!(pending.contains("1.0:11"));
+
+        // An EOE record explicitly completes the group and clears `pending`.
+        let fourth = AuditdSensor
+            .parse_live_chunk("type=EOE msg=audit(1.0:11):\n", &mut pending)
+            .unwrap();
+        assert_eq!(fourth.len(), 1);
+        assert!(pending.is_empty());
     }
 }

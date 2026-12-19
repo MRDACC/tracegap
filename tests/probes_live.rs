@@ -117,17 +117,20 @@ fn real_probes_run_and_correlate_end_to_end() {
         .filter(|p| matches!(p.spec.id.as_str(), "io" | "openat2" | "splice"))
     {
         for leg in [&pair.classic, &pair.modern] {
-            let path = leg.target_hint.as_deref().unwrap();
-            assert!(!std::path::Path::new(path).exists(), "leftover {path}");
+            if let Some(path) = leg.target_hint.as_deref() {
+                assert!(!std::path::Path::new(path).exists(), "leftover {path}");
+            }
         }
     }
 
-    // Hardened-shaped events for every leg: everything that ran must be DETECTED.
+    // Hardened-shaped events for every leg that ran: everything that ran must be DETECTED.
     let mut jsonl = String::new();
     for pair in &executions {
         for leg in [&pair.classic, &pair.modern] {
-            jsonl.push_str(&hardened_event(leg));
-            jsonl.push('\n');
+            if leg.succeeded {
+                jsonl.push_str(&hardened_event(leg));
+                jsonl.push('\n');
+            }
         }
     }
     let events = TetragonSensor.parse_jsonl_str(&jsonl).unwrap();
@@ -153,8 +156,10 @@ fn real_probes_run_and_correlate_end_to_end() {
     // Classic-only events (naive policy shape): every pair whose modern leg ran is a BLIND_SPOT.
     let mut classic_only = String::new();
     for pair in &executions {
-        classic_only.push_str(&hardened_event(&pair.classic));
-        classic_only.push('\n');
+        if pair.classic.succeeded {
+            classic_only.push_str(&hardened_event(&pair.classic));
+            classic_only.push('\n');
+        }
     }
     let events = TetragonSensor.parse_jsonl_str(&classic_only).unwrap();
     let report = correlator::correlate_executions("tetragon", &executions, &events);

@@ -82,6 +82,34 @@ How each pair works is described in [docs/techniques.md](./docs/techniques.md).
 
 ---
 
+## Installation
+
+### Prebuilt Binary (Linux `x86_64`)
+
+Download the archive from [GitHub Releases](https://github.com/MRDACC/tracegap/releases), verify `SHA256SUMS.txt`, and keep both `tracegap` and `tracegap-canary` in the same directory (or set `TRACEGAP_CANARY_BIN`):
+
+```bash
+tar -xzf tracegap-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+cd tracegap-v0.2.0-x86_64-unknown-linux-gnu
+./tracegap list-probes
+```
+
+### From Source (Rust `stable`, Edition 2024)
+
+```bash
+cargo install --git https://github.com/MRDACC/tracegap --tag v0.2.0
+```
+
+Or clone the repository to use the bundled policies, lab setup, and offline fixtures:
+
+```bash
+git clone https://github.com/MRDACC/tracegap.git
+cd tracegap
+cargo build --release
+```
+
+---
+
 ## How to Reproduce Locally
 
 ### Target Environment Requirements
@@ -142,7 +170,7 @@ sudo auditctl -D
 
 ### Sharing captures
 
-A capture keeps only events from the run's own process tree plus any event used as evidence, but raw events still contain host metadata. Tetragon captures can be scrubbed (other sensors' captures are not supported by the script; review them by hand):
+A capture keeps only events from the run's own process tree plus any event used as evidence, but raw events still contain host metadata. Captures from Tetragon, Falco, and auditd can be scrubbed before sharing:
 
 ```bash
 scripts/anonymize_capture.py tmp/run.capture.jsonl out.jsonl \

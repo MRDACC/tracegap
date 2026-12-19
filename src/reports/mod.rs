@@ -43,15 +43,15 @@ pub fn render_with_color(
 pub struct RenderOptions {
     /// ANSI colors in terminal output.
     pub color: bool,
-    /// Policy file SARIF results are located at.
-    pub sarif_policy_uri: String,
+    /// Policy file SARIF results are located at; defaults to the report sensor's naive policy.
+    pub sarif_policy_uri: Option<String>,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             color: true,
-            sarif_policy_uri: sarif::DEFAULT_POLICY_URI.to_string(),
+            sarif_policy_uri: None,
         }
     }
 }
@@ -65,6 +65,12 @@ pub fn render_with_options(
     match format {
         OutputFormat::Terminal => Ok(terminal::render_with_color(report, options.color)),
         OutputFormat::Json => json::render(report),
-        OutputFormat::Sarif => sarif::render_with_policy(report, &options.sarif_policy_uri),
+        OutputFormat::Sarif => {
+            let policy = options
+                .sarif_policy_uri
+                .as_deref()
+                .unwrap_or_else(|| sarif::default_policy_uri(&report.sensor));
+            sarif::render_with_policy(report, policy)
+        }
     }
 }

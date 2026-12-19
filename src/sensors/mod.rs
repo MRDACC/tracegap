@@ -74,6 +74,16 @@ pub trait TelemetrySensor {
     fn records(&self, raw: &str) -> Vec<String> {
         raw.lines().map(str::to_string).collect()
     }
+    /// Parses a live log chunk, carrying over any trailing lines of an incomplete multi-line event
+    /// in `pending` across polls. Single-line sensors leave `pending` empty.
+    fn parse_live_chunk(
+        &self,
+        chunk: &str,
+        pending: &mut String,
+    ) -> Result<Vec<TelemetryEvent>, String> {
+        let _ = pending;
+        self.parse_jsonl_str(chunk)
+    }
 }
 
 /// Names accepted by [`by_name`].

@@ -117,6 +117,10 @@ impl LogFollower {
 
     /// Returns every complete line written since the previous call, in write order.
     pub fn poll(&mut self) -> Result<String, String> {
+        self.poll_with(|| {})
+    }
+
+    fn poll_with(&mut self, mut before_reopen: impl FnMut()) -> Result<String, String> {
         let path = self.path.clone();
         let read_err = |e: std::io::Error| format!("failed to read {}: {e}", path.display());
         let mut out = String::new();
@@ -133,22 +137,34 @@ impl LogFollower {
         if !rotated {
             return Ok(out);
         }
-        if let Some(id) = self.tail.take().and_then(|t| t.identity) {
+        let old_tail = self.tail.take();
+        if let Some(id) = old_tail.as_ref().and_then(|t| t.identity) {
             self.consumed.insert(id);
         }
-        for sibling in self.rotated_siblings(current_identity) {
-            let mut tail = Tail::open(&sibling, false).map_err(read_err)?;
+        before_reopen();
+        // Open the live path before scanning rotated siblings so we exclude the file we actually
+        // opened, not the stale `current_identity` from before a concurrent second rotation.
+        let new_tail = match Tail::open(&self.path, false) {
+            Ok(tail) => Some(tail),
+            // Rotated again right now: picked up by the next call.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(read_err(e)),
+        };
+        drop(old_tail);
+        let new_identity = new_tail.as_ref().and_then(|t| t.identity);
+        for sibling in self.rotated_siblings(new_identity) {
+            let mut tail = match Tail::open(&sibling, false) {
+                Ok(tail) => tail,
+                // Renamed or removed mid-rotation; the next poll will find it if it moved.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(read_err(e)),
+            };
             tail.read_complete(&mut out).map_err(read_err)?;
             self.consumed.extend(tail.identity);
         }
-        match Tail::open(&self.path, false) {
-            Ok(mut tail) => {
-                tail.read_complete(&mut out).map_err(read_err)?;
-                self.tail = Some(tail);
-            }
-            // Rotated again right now: picked up by the next call.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(read_err(e)),
+        if let Some(mut tail) = new_tail {
+            tail.read_complete(&mut out).map_err(read_err)?;
+            self.tail = Some(tail);
         }
         Ok(out)
     }
@@ -251,6 +267,7 @@ pub fn collect(
     let start = Instant::now();
     let (mut log_changed, mut run_changed) = (start, start);
     let mut delta = String::new();
+    let mut pending = String::new();
     let mut relevant: Vec<TelemetryEvent> = Vec::new();
     let mut sentinel_seen = false;
     loop {
@@ -259,7 +276,10 @@ pub fn collect(
         if !chunk.is_empty() {
             log_changed = Instant::now();
             // Malformed input is reported by the final parse of the whole delta.
-            for ev in sensor.parse_jsonl_str(&chunk).unwrap_or_default() {
+            for ev in sensor
+                .parse_live_chunk(&chunk, &mut pending)
+                .unwrap_or_default()
+            {
                 if run.sentinel.is_some_and(|s| ev.contains_canary(s)) {
                     sentinel_seen = true;
                 } else if run.concerns(&ev) {
@@ -298,6 +318,7 @@ pub fn collect(
 mod tests {
     use super::*;
     use crate::probes::{ProbeExecution, ProbeRole, ProbeSpecSnapshot, catalog};
+    use crate::sensors::auditd::AuditdSensor;
     use crate::sensors::tetragon::TetragonSensor;
     use std::io::Write;
 
@@ -390,6 +411,32 @@ mod tests {
         rotate("tetragon-r3.log", "d1\n");
         append(&log, "d2\n");
         assert_eq!(follower.poll().unwrap(), "partial done\nd1\nd2\n");
+        assert_eq!(follower.poll().unwrap(), "");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn follower_does_not_lose_file_on_second_rotation_during_poll() {
+        let dir = scratch("rotate-race");
+        let log = dir.join("tetragon.log");
+        fs::write(&log, "before\n").unwrap();
+        let mut follower = LogFollower::start(&log).unwrap();
+
+        append(&log, "a1\n");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::rename(&log, dir.join("tetragon-r1.log")).unwrap();
+        fs::write(&log, "b1\n").unwrap();
+
+        // Simulate a second rotation occurring inside `poll` after `current_identity` was read.
+        let out = follower
+            .poll_with(|| {
+                append(&log, "b2\n");
+                std::thread::sleep(Duration::from_millis(20));
+                fs::rename(&log, dir.join("tetragon-r2.log")).unwrap();
+                fs::write(&log, "c1\n").unwrap();
+            })
+            .unwrap();
+        assert_eq!(out, "a1\nb1\nb2\nc1\n");
         assert_eq!(follower.poll().unwrap(), "");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -501,5 +548,58 @@ mod tests {
             took >= Duration::from_millis(200) && took < Duration::from_secs(2),
             "{took:?}"
         );
+    }
+
+    #[test]
+    fn collect_detects_auditd_sentinel_split_across_polls() {
+        let dir = scratch("auditd-split-sentinel");
+        let log = dir.join("audit.log");
+        fs::write(&log, "").unwrap();
+        let mut follower = LogFollower::start(&log).unwrap();
+
+        // First half of the sentinel event arrives alone before the first poll.
+        append(
+            &log,
+            "type=SYSCALL msg=audit(1.0:10): arch=c000003e syscall=59 pid=900 exe=\"/opt/tracegap-canary\"\n",
+        );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let executions = io_run();
+        let (took, delta) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(120));
+                // Second half of the sentinel arrives in a later poll, followed by continuous noise.
+                append(
+                    &log,
+                    "type=EXECVE msg=audit(1.0:10): argc=3 a0=\"tracegap-canary\" a1=\"--canary\" a2=\"tg-sentinel-flush-abc\"\n",
+                );
+                let mut serial = 11u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    append(
+                        &log,
+                        &format!(
+                            "type=SYSCALL msg=audit(1.0:{serial}): arch=c000003e syscall=257 pid=1 exe=\"/bin/x\"\n"
+                        ),
+                    );
+                    serial += 1;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            });
+            let started = Instant::now();
+            let run = Run {
+                executions: &executions,
+                orchestrator_pid: 500,
+                sentinel: Some(SENTINEL),
+            };
+            let delta = collect(&mut follower, &AuditdSensor, run, config(300, 5000)).unwrap();
+            let took = started.elapsed();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (took, delta)
+        });
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+            "split auditd sentinel should end wait after settle, not max_wait: {took:?}"
+        );
+        assert_eq!(delta.matches("tg-sentinel-flush-abc").count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

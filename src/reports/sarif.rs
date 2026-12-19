@@ -6,9 +6,19 @@ use crate::correlator::{CorrelationReport, VisibilityState};
 use crate::probes::ProbeCategory;
 use serde::Serialize;
 
-/// Default repository-relative policy file a gap is reported against (must exist so code scanning
-/// can link it). Override with [`render_with_policy`] when evaluating another policy.
+/// Default repository-relative policy file a gap is reported against for Tetragon (must exist so
+/// code scanning can link it). Use [`default_policy_uri`] to pick the sensor's naive policy, or
+/// override with [`render_with_policy`].
 pub const DEFAULT_POLICY_URI: &str = "policies/naive/syscall-naive-policy.yaml";
+
+/// Default repository-relative naive policy file for `sensor`.
+pub fn default_policy_uri(sensor: &str) -> &'static str {
+    match sensor {
+        "falco" => "policies/falco/naive.yaml",
+        "auditd" => "policies/auditd/naive.rules",
+        _ => DEFAULT_POLICY_URI,
+    }
+}
 
 const SARIF_SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
 
@@ -101,7 +111,7 @@ struct SarifProperties {
 
 /// Exports the correlation report as SARIF v2.1.0 for GitHub Code Scanning / Security tab.
 pub fn render(report: &CorrelationReport) -> Result<String, String> {
-    render_with_policy(report, DEFAULT_POLICY_URI)
+    render_with_policy(report, default_policy_uri(&report.sensor))
 }
 
 /// Exports SARIF with every result located at `policy_uri` (the policy that should close the gap).
